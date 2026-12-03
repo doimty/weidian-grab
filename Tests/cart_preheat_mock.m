@@ -1935,9 +1935,9 @@ static void FixtureConcurrentCases(void) {
         slow.delay = 0.03;
         CreateSteps = @[FixtureTransportFailure(), slow,
                         [WDGFixtureStep success:@{@"order_id": @"fixture-wave-2"}], FixtureHangingCreate()];
-        ExpectedCreateLanes = 4;
         WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
         FixtureConfigureLanes(run, 2);
+        ExpectedCreateLanes = 4; // two waves of two lanes (set after lanes, which resets it)
         FixtureStart(run);
         NSDictionary *terminal = FixtureFinish(run);
         FixtureFirstSuccess(terminal, 2);

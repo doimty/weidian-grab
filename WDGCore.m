@@ -5,6 +5,7 @@
 #import "WDGCart.h"
 #import "WDGClock.h"
 #import "WDGAds.h"
+#import "WDGKeepAlive.h"
 #import <fcntl.h>
 #import <unistd.h>
 #import <errno.h>
@@ -13,7 +14,7 @@
 #import <string.h>
 
 NSString * const WDGStateDidChange = @"WDGStateDidChange";
-NSString * const WDGVersion = @"0.9.19";
+NSString * const WDGVersion = @"0.10.0";
 #ifndef WDG_BUILD_ID
 #define WDG_BUILD_ID "local-unbuilt"
 #endif
@@ -46,13 +47,11 @@ static BOOL WDGClockOffsetsWithin(NSDictionary *a, NSDictionary *b, double toler
     NSNumber *rawB=[b[@"rawOffsetMs"] isKindOfClass:NSNumber.class]?b[@"rawOffsetMs"]:b[@"offsetMs"];
     return dOff<=toleranceMs&&fabs([rawA doubleValue]-[rawB doubleValue])<=toleranceMs;
 }
-// Total CreateOrder calls for one cart task never exceed 3: lanes x attempts
-// is capped, so a multi-lane race cannot multiply retries into more orders
-// than the confirm sheet promises. Single lane keeps its configured attempts.
-NSUInteger WDGEffectiveRetryAttempts(NSUInteger lanes, NSUInteger attempts) {
-    if(lanes<=1)return MAX(attempts,(NSUInteger)1);
-    return MIN(attempts,MAX(3/lanes,(NSUInteger)1));
+// Retry window choices offered by the panel (seconds after the due time).
+static BOOL WDGRetryWindowAllowed(NSTimeInterval window) {
+    return window==10||window==30||window==60||window==120;
 }
+static const NSTimeInterval WDGDetailLateLimit=30;
 // Age the cached observation without touching the native clock. The pure
 // converter also detects a wall/uptime discrepancy since the observation.
 static NSDictionary *WDGCachedClockStatus(NSDictionary *sample) {
@@ -60,7 +59,7 @@ static NSDictionary *WDGCachedClockStatus(NSDictionary *sample) {
         @"reason":@"尚无有效校准样本",@"source":@"none",@"updatedAtServerMs":NSNull.null,
         @"sampledAt":@0,@"sampledUptime":@0,@"ageMs":NSNull.null};
     NSMutableDictionary *result=[sample mutableCopy];
-    double elapsed=NSProcessInfo.processInfo.systemUptime-[sample[@"sampledUptime"] doubleValue];
+    double elapsed=WDGMonotonicSeconds()-[sample[@"sampledUptime"] doubleValue];
     if([sample[@"ageMs"] isKindOfClass:NSNumber.class]&&isfinite(elapsed))
         result[@"ageMs"]=@([sample[@"ageMs"] doubleValue]+MAX(0,elapsed)*1000);
     NSString *reason=nil;
@@ -302,7 +301,7 @@ static id WDGDetailFind(UIViewController *controller,NSUInteger depth) {
     return nil;
 }
 static id WDGDetailController(NSString **reason) {
-    if(UIApplication.sharedApplication.applicationState!=UIApplicationStateActive){if(reason)*reason=@"请保持微店在前台";return nil;}
+    if(UIApplication.sharedApplication.applicationState!=UIApplicationStateActive){if(reason)*reason=@"请回到微店并打开商品详情页";return nil;}
     if(!NSClassFromString(@"WDBGoodsDetailController")){if(reason)*reason=@"当前版本未提供商品详情页控制器";return nil;}
     for(UIWindow *window in WDGDetailWindows()) {
         if(!window||window.hidden||window.alpha<=0.01)continue;
@@ -370,7 +369,7 @@ id WDGVisibleDetailController(NSString **reason) {
 @property (nonatomic,strong) NSDecimalNumber *cartMaximum;
 @property (nonatomic) NSUInteger cartLanes;
 @property (nonatomic) BOOL cartRetryEnabled;
-@property (nonatomic) NSUInteger cartRetryAttempts;
+@property (nonatomic) NSTimeInterval cartRetryWindow;
 @property (nonatomic,copy) NSDictionary *serverClock;
 @property (nonatomic,copy) NSDictionary *cartClockSnapshot;
 @property (nonatomic,strong) NSDate *cartLocalDue;
@@ -381,6 +380,9 @@ id WDGVisibleDetailController(NSString **reason) {
 @property (nonatomic,strong) NSTimer *detailPoll;
 @property (nonatomic) NSUInteger detailPollAttempts;
 @property (nonatomic) NSTimeInterval detailFiredAt;
+// Seconds the detail poll spent paused while the App was inactive.
+@property (nonatomic) NSTimeInterval detailPausedSeconds;
+@property (nonatomic) BOOL detailPauseLogged;
 // Diagnostics only: the terminal detail_finish event is emitted exactly once,
 // and the last observed sample stage is kept so the timeout reason can name it.
 @property (nonatomic) BOOL detailFinished;
@@ -415,7 +417,8 @@ id WDGVisibleDetailController(NSString **reason) {
 - (instancetype)init {
     if ((self=[super init])) {
         _captureEnabled=YES;
-        [WDGOrderService setExecutionAllowedCheck:^BOOL{return UIApplication.sharedApplication.applicationState==UIApplicationStateActive;}];
+        // Execution never depends on the foreground: retry is on by default.
+        _cartRetryEnabled=YES;_cartRetryWindow=60;
         _snapshot=@{};
         _recent=[NSMutableArray array];
         _task=[@{@"id":@"",@"state":@"idle",@"action":@"",@"sampleKey":@"",@"payType":[NSNull null],@"dueAt":@0} mutableCopy];
@@ -432,6 +435,9 @@ id WDGVisibleDetailController(NSString **reason) {
             if ([enabled isKindOfClass:NSNumber.class]) _captureEnabled=enabled.boolValue;
             NSNumber *ads=prior[@"adsEnabled"];
             if ([ads isKindOfClass:NSNumber.class]) WDGAdsSetEnabled(ads.boolValue);
+            NSNumber *retry=prior[@"retryEnabled"],*window=prior[@"retryWindow"];
+            if ([retry isKindOfClass:NSNumber.class]) _cartRetryEnabled=retry.boolValue;
+            if ([window isKindOfClass:NSNumber.class] && WDGRetryWindowAllowed(window.doubleValue)) _cartRetryWindow=window.doubleValue;
             // Never resume a transaction after process restart: UI bindings are gone.
             NSDictionary *task=prior[@"task"];
             if ([task isKindOfClass:NSDictionary.class] && [@[@"armed",@"firing",@"preheating",@"waitingSale",@"sending",@"unknown"] containsObject:task[@"state"]]) {
@@ -443,7 +449,9 @@ id WDGVisibleDetailController(NSString **reason) {
         }
         WDGAdsInstall();
         NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
-        [nc addObserver:self selector:@selector(willResign:) name:UIApplicationWillResignActiveNotification object:nil];
+        // Background / lock never cancels a task any more; these are logged only.
+        [nc addObserver:self selector:@selector(enteredBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+        [nc addObserver:self selector:@selector(enteringForeground:) name:UIApplicationWillEnterForegroundNotification object:nil];
         [nc addObserver:self selector:@selector(clockChanged:) name:UIApplicationSignificantTimeChangeNotification object:nil];
         [self recordEvent:@"startup" details:@{@"version":WDGVersion,@"build":WDGBuildID}];
     }
@@ -457,7 +465,7 @@ id WDGVisibleDetailController(NSString **reason) {
     }
     return @{@"version":WDGVersion,@"build":WDGBuildID,@"captureEnabled":@(self.captureEnabled),
              @"snapshot":self.snapshot?:@{},@"task":[self.task copy],@"events":[self.recent copy],
-             @"firedCount":@(self.firedCount),@"ioError":self.ioError?:@"",@"storagePath":self.storagePath,@"receipt":self.lastReceipt?:@{},@"transport":[WDGOrderService diagnostics],@"cart":WDGCartDiagnostics(),@"clock":WDGCachedClockStatus(self.serverClock),@"ads":WDGAdsDiagnostics(),@"retryEnabled":@(self.cartRetryEnabled),@"retryAttempts":@(self.cartRetryAttempts?:1)};
+             @"firedCount":@(self.firedCount),@"ioError":self.ioError?:@"",@"storagePath":self.storagePath,@"receipt":self.lastReceipt?:@{},@"transport":[WDGOrderService diagnostics],@"cart":WDGCartDiagnostics(),@"clock":WDGCachedClockStatus(self.serverClock),@"ads":WDGAdsDiagnostics(),@"retryEnabled":@(self.cartRetryEnabled),@"retryWindow":@(self.cartRetryWindow),@"retryMaxCalls":@(WDGDefaultRetryTiming().maxCreateCalls),@"keepAlive":WDGKeepAliveStatus()};
 }
 - (void)setAdsEnabled:(BOOL)enabled {
     if(![NSThread isMainThread]){dispatch_async(dispatch_get_main_queue(), ^{[self setAdsEnabled:enabled];});return;}
@@ -475,7 +483,7 @@ id WDGVisibleDetailController(NSString **reason) {
 - (void)persist {
     // Call only on the main queue. All persisted fields are our own metadata or
     // the adapter's product whitelist, never an NSURLRequest or raw model.
-    NSDictionary *payload=@{@"version":WDGVersion,@"build":WDGBuildID,@"captureEnabled":@(self.captureEnabled),@"adsEnabled":@(WDGAdsEnabled()),@"snapshot":self.snapshot?:@{},@"task":[self.task copy]};
+    NSDictionary *payload=@{@"version":WDGVersion,@"build":WDGBuildID,@"captureEnabled":@(self.captureEnabled),@"adsEnabled":@(WDGAdsEnabled()),@"retryEnabled":@(self.cartRetryEnabled),@"retryWindow":@(self.cartRetryWindow),@"snapshot":self.snapshot?:@{},@"task":[self.task copy]};
     NSError *error=nil;
     NSData *json=[NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:&error];
     if (json && [json writeToFile:[self.storagePath stringByAppendingPathComponent:@"state.json"] options:NSDataWritingAtomic error:&error]) {
@@ -491,7 +499,7 @@ id WDGVisibleDetailController(NSString **reason) {
         dispatch_async(dispatch_get_main_queue(), ^{[self recordEvent:event details:copy];});return;
     }
     // This explicit key allowlist is also applied to diagnostics from hooks.
-    NSSet *allowed=[NSSet setWithArray:@[@"version",@"build",@"stage",@"pageKind",@"source",@"class",@"selector",@"itemCount",@"reason",@"action",@"taskId",@"state",@"latenessMs",@"captureEnabled",@"errorCode",@"result"]];
+    NSSet *allowed=[NSSet setWithArray:@[@"version",@"build",@"stage",@"pageKind",@"source",@"class",@"selector",@"itemCount",@"reason",@"action",@"taskId",@"state",@"latenessMs",@"captureEnabled",@"errorCode",@"result",@"attempt",@"createCalls",@"errorMsg",@"clockMode",@"keepAlive",@"retryWindow"]];
     NSMutableDictionary *safe=[NSMutableDictionary dictionary];
     [details enumerateKeysAndObjectsUsingBlock:^(id key,id value,BOOL *stop){
         if ([allowed containsObject:key] && ([value isKindOfClass:NSString.class] || [value isKindOfClass:NSNumber.class])) safe[key]=value;
@@ -512,7 +520,14 @@ id WDGVisibleDetailController(NSString **reason) {
         close(fd);
     } else self.ioError=[NSString stringWithFormat:@"event log errno %d",errno];
     [self persist];
+    [self syncKeepAlive];
     [[NSNotificationCenter defaultCenter] postNotificationName:WDGStateDidChange object:self];
+}
+// Keep-alive runs exactly while a task can still act (armed .. sending).
+- (void)syncKeepAlive {
+    NSString *state=[self.task[@"state"] isKindOfClass:NSString.class]?self.task[@"state"]:@"";
+    if([@[@"armed",@"firing",@"preheating",@"waitingSale",@"sending"] containsObject:state])WDGKeepAliveStart();
+    else WDGKeepAliveStop();
 }
 - (void)setCaptureEnabled:(BOOL)enabled {
     if(!NSThread.isMainThread){dispatch_async(dispatch_get_main_queue(), ^{[self setCaptureEnabled:enabled];});return;}
@@ -569,9 +584,12 @@ id WDGVisibleDetailController(NSString **reason) {
     BOOL armed=[self armAt:date action:@"preheatOnce" payType:nil error:error];
     self.cartMaximum=nil;self.cartLanes=1;self.cartLocalDue=nil;self.cartClockSnapshot=nil;return armed;
 }
-- (void)setRetryEnabled:(BOOL)enabled attempts:(NSUInteger)attempts {
-    if(![NSThread isMainThread]){dispatch_async(dispatch_get_main_queue(), ^{[self setRetryEnabled:enabled attempts:attempts];});return;}
-    self.cartRetryEnabled=enabled;self.cartRetryAttempts=attempts;
+- (void)setRetryEnabled:(BOOL)enabled window:(NSTimeInterval)window {
+    if(![NSThread isMainThread]){dispatch_async(dispatch_get_main_queue(), ^{[self setRetryEnabled:enabled window:window];});return;}
+    self.cartRetryEnabled=enabled;
+    if(WDGRetryWindowAllowed(window))self.cartRetryWindow=window;
+    // Applies to the next task; an armed task keeps what its confirm sheet showed.
+    [self recordEvent:@"retry_setting" details:@{@"result":enabled?@"on":@"off",@"retryWindow":@(self.cartRetryWindow)}];
 }
 - (BOOL)armAt:(NSDate *)date action:(NSString *)action payType:(NSNumber *)payType error:(NSError **)error {
     if(!NSThread.isMainThread){if(error)*error=WGDError(1,@"请在主线程设置任务");return NO;}
@@ -588,7 +606,6 @@ id WDGVisibleDetailController(NSString **reason) {
     NSString *reason=nil;
     if(![@[@"reminder",@"dryRun",@"serviceOnce",@"preheatOnce",@"detailOnce"] containsObject:action])reason=@"未知任务类型";
     else if(!isfinite(delta)||delta<2||delta>86400)reason=@"任务时间请设在 2 秒至 24 小时以内";
-    else if(UIApplication.sharedApplication.applicationState!=UIApplicationStateActive)reason=@"请保持微店在前台；后台或锁屏期间不保证执行";
     else if(detailTask){
         // Same gates as the fire path: visible detail page, readable itemId and
         // an exact void(id,SEL) purchase method. Nothing is stored on disk.
@@ -620,7 +637,7 @@ id WDGVisibleDetailController(NSString **reason) {
         reason=@"公告时刻与本地执行时刻都须在未来 2 秒至 12 小时内，请重新确认时差和时间";
     if(reason){if(error)*error=WGDError(2,reason);return NO;}
     WDGOrderService *prepared=nil;
-    NSUInteger effectiveAttempts=WDGEffectiveRetryAttempts(self.cartLanes,self.cartRetryAttempts?:1);
+    BOOL retryOn=self.cartRetryEnabled;NSTimeInterval retryWindow=self.cartRetryWindow;
     if([action isEqual:@"serviceOnce"]){
         prepared=WDGPrepareObservedInterface(sampleKey,payType,error);
         if(!prepared)return NO;
@@ -628,7 +645,7 @@ id WDGVisibleDetailController(NSString **reason) {
         prepared=[self preparePreheatWithPayType:nil error:error];
         if(!prepared||![prepared.sampleKey isEqual:sampleKey]||
            ![prepared configureConcurrentLanes:self.cartLanes error:error]||
-           ![prepared configureRetryEnabled:self.cartRetryEnabled attempts:effectiveAttempts error:error]||
+           ![prepared configureRetryEnabled:retryOn window:retryWindow error:error]||
            ![prepared configureCartDueAt:localDue maximumTotal:maximum error:error]){
             if(prepared&&![prepared.sampleKey isEqual:sampleKey]&&error)*error=WGDError(21,@"准备期间购物车目标已变化，请重新确认");
             return NO;
@@ -643,18 +660,22 @@ id WDGVisibleDetailController(NSString **reason) {
         if(!nowTarget||![nowItemID isEqualToString:detailItemID]){if(error)*error=WGDError(21,nowReason?:@"详情页商品已变化，请重新确认");return NO;}
         detailTarget=nowTarget;detailItemID=nowItemID;
     }
-    NSTimeInterval armedAt=NSDate.date.timeIntervalSince1970,armedUptime=NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval armedAt=NSDate.date.timeIntervalSince1970,armedMono=WDGMonotonicSeconds();
     NSTimeInterval dueTS=localDue.timeIntervalSince1970;
     if(cartTask&&(date.timeIntervalSince1970-armedAt<2||date.timeIntervalSince1970-armedAt>43200||dueTS-armedAt<2||dueTS-armedAt>43200)){
         if(error)*error=WGDError(2,@"准备后公告时刻或本地执行时刻已超出未来 2 秒至 12 小时，请重新确认");return NO;
     }
     self.preparedService=prepared;self.lastReceipt=nil;
     NSTimeInterval fireAt=cartTask?dueTS-5:dueTS;
-    self.task=[@{@"id":NSUUID.UUID.UUIDString,@"state":@"armed",@"action":action,@"sampleKey":sampleKey?:@"",@"payType":cartTask?NSNull.null:(payType?:NSNull.null),@"announcedDueAt":@(date.timeIntervalSince1970),@"dueAt":@(dueTS),@"fireAt":@(fireAt),@"armedAt":@(armedAt),@"armedUptime":@(armedUptime)} mutableCopy];
+    self.task=[@{@"id":NSUUID.UUID.UUIDString,@"state":@"armed",@"action":action,@"sampleKey":sampleKey?:@"",@"payType":cartTask?NSNull.null:(payType?:NSNull.null),@"announcedDueAt":@(date.timeIntervalSince1970),@"dueAt":@(dueTS),@"fireAt":@(fireAt),@"armedAt":@(armedAt),@"armedMono":@(armedMono)} mutableCopy];
+    // How late a tick may still fire: cart = T-5 preheat + the retry window, so
+    // a phone that slept through due fires on wake while still inside it.
+    NSTimeInterval lateLimit=cartTask?5+(retryOn?retryWindow:5):(detailTask?WDGDetailLateLimit:2);
+    self.task[@"lateLimit"]=@(lateLimit);
     // The controller stays memory-only (weak) and the item id is the only
     // detail-page fact written to task metadata.
     self.detailController=detailTask?detailTarget:nil;
-    self.detailPollAttempts=0;self.detailFiredAt=0;
+    self.detailPollAttempts=0;self.detailFiredAt=0;self.detailPausedSeconds=0;self.detailPauseLogged=NO;
     self.detailFinished=NO;self.detailSawNewSample=NO;self.detailLastStage=nil;
     self.detailSawSample=NO;self.detailOnlyQuickRequest=YES;
     self.detailSkuSeen=NO;
@@ -662,7 +683,8 @@ id WDGVisibleDetailController(NSString **reason) {
         NSDictionary *clock=self.cartClockSnapshot?:WDGCachedClockStatus(nil);BOOL native=WDGNativeClockMode(clock);
         self.task[@"warmupAt"]=@(fireAt);
         self.task[@"maximumTotal"]=maximum.stringValue;self.task[@"concurrentLanes"]=@(self.cartLanes);
-        self.task[@"retryEnabled"]=@(self.cartRetryEnabled);self.task[@"retryAttempts"]=@(effectiveAttempts);
+        self.task[@"retryEnabled"]=@(retryOn);self.task[@"retryWindow"]=@(retryWindow);
+        self.task[@"retryMaxCalls"]=@(WDGDefaultRetryTiming().maxCreateCalls);
         self.task[@"clockMode"]=native?@"native_recent":@"local";
         self.task[@"clockOffsetMs"]=native?clock[@"offsetMs"]:@0;
         self.task[@"clockSource"]=clock[@"source"]?:@"none";
@@ -677,7 +699,7 @@ id WDGVisibleDetailController(NSString **reason) {
     }
     // Inside the last five seconds, start the same one warmup immediately.
     // Persist the exact T-5 instant; do not add an early Create or a retry.
-    WDGTaskGateArm(&_taskGate,cartTask?MAX(armedAt,fireAt):fireAt);
+    WDGTaskGateArm(&_taskGate,cartTask?MAX(armedAt,fireAt):fireAt,lateLimit);
     self.timer=[NSTimer timerWithTimeInterval:0.1 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
     [self recordEvent:@"task_armed" details:@{@"taskId":self.task[@"id"],@"action":action}];
@@ -697,28 +719,39 @@ id WDGVisibleDetailController(NSString **reason) {
 - (void)tick:(NSTimer *)timer {
     if(timer!=self.timer){[timer invalidate];return;}
     if(![self.task[@"state"] isEqual:@"armed"]){[timer invalidate];self.timer=nil;return;}
-    NSTimeInterval now=NSDate.date.timeIntervalSince1970;
     BOOL cartTask=[self.task[@"action"] isEqual:@"preheatOnce"];
-    if(cartTask){
-        NSTimeInterval wallElapsed=now-[self.task[@"armedAt"] doubleValue];
-        NSTimeInterval uptimeElapsed=NSProcessInfo.processInfo.systemUptime-[self.task[@"armedUptime"] doubleValue];
-        // Cheap local checks also catch backward jumps before the wall clock
-        // reaches T-5. Native state is read only when the gate actually fires.
-        if(!isfinite(wallElapsed)||!isfinite(uptimeElapsed)||uptimeElapsed<0||fabs(wallElapsed-uptimeElapsed)>0.250){
-            WDGInvalidateServerClock();[self cancelTask:@"系统时间与计时基准偏差超过 250 ms，任务已取消，请重新确认"];return;
-        }
-    }
-    WDGTickDecision decision=WDGTaskGateTick(&_taskGate,now,UIApplication.sharedApplication.applicationState==UIApplicationStateActive);
+    if(cartTask)[self checkClockConsistency:nil];
+    if(![self.task[@"state"] isEqual:@"armed"])return;
+    NSTimeInterval now=NSDate.date.timeIntervalSince1970;
+    // Only the page-bound detail task needs the UI: it pauses (never cancels)
+    // while the App is inactive and fires once it is active again.
+    BOOL paused=[self.task[@"action"] isEqual:@"detailOnce"]&&UIApplication.sharedApplication.applicationState!=UIApplicationStateActive;
+    WDGTickDecision decision=WDGTaskGateTick(&_taskGate,now,paused);
     if(decision==WDGTickWait)return;
-    if(decision==WDGTickInactive){[self cancelTask:@"微店离开前台，任务已取消"];return;}
-    if(decision==WDGTickExpired){[self cancelTask:@"错过执行时刻超过 2 秒或时间无效，请重新设置"];return;}
+    if(decision==WDGTickPaused){
+        if(![self.task[@"reason"] isEqual:@"已到点，等待回到微店商品页后执行"]){
+            self.task[@"reason"]=@"已到点，等待回到微店商品页后执行";
+            [self recordEvent:@"detail_paused" details:@{@"taskId":self.task[@"id"]?:@""}];
+        }
+        return;
+    }
+    if(decision==WDGTickExpired){[self cancelTask:[NSString stringWithFormat:@"唤醒时已超过执行窗口（%.0f 秒）或时间无效，未提交",[self.task[@"lateLimit"] doubleValue]]];return;}
     if(decision==WDGTickIdle){[timer invalidate];self.timer=nil;return;}
     if(cartTask&&[self.task[@"clockMode"] isEqual:@"native_recent"]){
+        // Fire-time recheck never cancels: a valid moved offset re-targets the
+        // local due time, an unusable sample keeps the offset frozen at arm.
         NSDictionary *fresh=[WDGReadServerClock() copy];self.serverClock=fresh;
         NSDate *announced=[NSDate dateWithTimeIntervalSince1970:[self.task[@"announcedDueAt"] doubleValue]];
-        if(!WDGClockOffsetsWithin(self.task[@"clockSample"],fresh,500)||!WDGLocalDeadlineFromClock(announced,fresh,NULL)){
-            [self cancelTask:@"微店时差已变化或有效样本已失效，任务已停止，请重新确认"];return;
+        NSString *why=nil;NSDate *freshLocal=WDGLocalDeadlineFromClock(announced,fresh,&why);
+        if(freshLocal&&!WDGClockOffsetsWithin(self.task[@"clockSample"],fresh,500)){
+            self.task[@"dueAt"]=@(freshLocal.timeIntervalSince1970);self.task[@"clockSample"]=fresh;
+            self.task[@"clockOffsetMs"]=fresh[@"offsetMs"]?:@0;self.task[@"serverOffsetMs"]=self.task[@"clockOffsetMs"];
+            [self.preparedService updateDueAt:freshLocal];
+            [self recordEvent:@"clock_adjusted" details:@{@"taskId":self.task[@"id"]?:@"",@"reason":@"微店时差已更新，按新样本执行"}];
+        } else if(!freshLocal){
+            [self recordEvent:@"clock_recheck" details:@{@"taskId":self.task[@"id"]?:@"",@"reason":[NSString stringWithFormat:@"%@；沿用设定时的时差",why?:@"样本不可用"]}];
         }
+        if(![self.task[@"state"] isEqual:@"armed"])return;
     }
     if([self.task[@"action"] isEqual:@"preheatOnce"] && ![self.task[@"sampleKey"] isEqual:WDGCartSnapshotKey()]){[self cancelTask:@"购物车目标、规格或数量已变化"];return;}
     NSTimeInterval late=now-[self.task[@"fireAt"] doubleValue];
@@ -739,7 +772,11 @@ id WDGVisibleDetailController(NSString **reason) {
         if(![self.task[@"id"] isEqual:taskID])return;
         if(!sent&&[@[@"preheating",@"waitingSale",@"sending"] containsObject:self.task[@"state"]]){self.task[@"state"]=@"failed";self.task[@"reason"]=error.localizedDescription?:@"参数验证未通过，未发出请求";self.preparedService=nil;[self recordEvent:@"interface_not_sent" details:@{@"taskId":taskID,@"reason":self.task[@"reason"]}];}
         else if(sent&&[@[@"preheating",@"waitingSale",@"sending"] containsObject:self.task[@"state"]]){
-            self.replyTimeout=[NSTimer timerWithTimeInterval:MAX(35,[self.task[@"dueAt"] doubleValue]-now+35) target:self selector:@selector(replyTimedOut:) userInfo:taskID repeats:NO];
+            // Backstop only: the service ends itself at due + window. Cover the
+            // whole window plus one wave timeout and a margin.
+            NSTimeInterval window=[self.task[@"retryEnabled"] boolValue]?[self.task[@"retryWindow"] doubleValue]:5;
+            NSTimeInterval backstop=[action isEqual:@"preheatOnce"]?[self.task[@"dueAt"] doubleValue]-NSDate.date.timeIntervalSince1970+window+WDGDefaultRetryTiming().waveTimeout+30:35;
+            self.replyTimeout=[NSTimer timerWithTimeInterval:MAX(35,backstop) target:self selector:@selector(replyTimedOut:) userInfo:taskID repeats:NO];
             [NSRunLoop.mainRunLoop addTimer:self.replyTimeout forMode:NSRunLoopCommonModes];
         }
     } else {
@@ -841,7 +878,13 @@ id WDGVisibleDetailController(NSString **reason) {
     NSString *taskID=[timer.userInfo isKindOfClass:NSString.class]?(NSString *)timer.userInfo:nil;
     if(!taskID||![self.task[@"id"] isEqual:taskID]){[timer invalidate];self.detailPoll=nil;return;}
     if(![self.task[@"action"] isEqual:@"detailOnce"]||![self.task[@"state"] isEqual:@"preheating"]){[timer invalidate];self.detailPoll=nil;[self finishDetailWithResult:@"failed" reason:@"任务状态已变化，停止等待确认页"];return;}
-    if(UIApplication.sharedApplication.applicationState!=UIApplicationStateActive){[timer invalidate];self.detailPoll=nil;[self cancelTask:@"微店离开前台，任务已取消"];return;}
+    if(UIApplication.sharedApplication.applicationState!=UIApplicationStateActive){
+        // Pause, never cancel: the page needs the UI, so wait until it is back.
+        self.detailPausedSeconds+=WDGDetailPollInterval;
+        if(!self.detailPauseLogged){self.detailPauseLogged=YES;self.task[@"reason"]=@"微店不在前台，等待回到商品页继续";[self recordEvent:@"detail_paused" details:@{@"taskId":taskID}];}
+        return;
+    }
+    self.detailPauseLogged=NO;
     UIAlertController *alert=WDGDetailVisibleAlert();
     if(alert){[self failDetailOnAlert:alert];return;}
     // Detect the spec sheet before the snapshot is read. Nothing in the sheet is
@@ -880,7 +923,7 @@ id WDGVisibleDetailController(NSString **reason) {
     // choosing a spec is interactive and server-backed. The deadline is derived
     // from the original firedAt and is never restarted.
     self.detailPollAttempts++;
-    NSTimeInterval elapsed=NSDate.date.timeIntervalSince1970-self.detailFiredAt;
+    NSTimeInterval elapsed=NSDate.date.timeIntervalSince1970-self.detailFiredAt-self.detailPausedSeconds;
     BOOL expired=self.detailSkuSeen?elapsed>=WDGDetailSkuWaitSeconds:self.detailPollAttempts>=WDGDetailPollTicks;
     if(expired){
         [timer invalidate];self.detailPoll=nil;
@@ -992,9 +1035,11 @@ id WDGVisibleDetailController(NSString **reason) {
     WDGOrderService *service=self.preparedService;
     BOOL stopped=service?[service cancelBeforeCreate]:![@[@"sending",@"unknown"] containsObject:self.task[@"state"]];
     if(!stopped){
+        // Requests already sent cannot be revoked, but no further wave is sent.
+        // The service reports cancelled, or unknown while a request is in flight.
+        [service stopRetrying:reason];
         if([self.task[@"id"] isEqual:taskID]&&[@[@"preheating",@"waitingSale",@"sending",@"unknown"] containsObject:self.task[@"state"]]){
-            if(![self.task[@"state"] isEqual:@"unknown"])self.task[@"state"]=@"sending";
-            self.task[@"reason"]=@"创建请求已经发出，继续核对结果；本地取消不代表撤单";
+            self.task[@"reason"]=[NSString stringWithFormat:@"%@；已发出的创建请求无法撤回，请核对微店订单列表",self.task[@"reason"]?:@"已停止重试"];
             [self recordEvent:@"cancel_after_send" details:@{@"taskId":taskID?:@""}];
         }
         self.cancellingTask=NO;return;
@@ -1012,13 +1057,16 @@ id WDGVisibleDetailController(NSString **reason) {
     if(!NSThread.isMainThread){NSDictionary *copy=[receipt copy];dispatch_async(dispatch_get_main_queue(), ^{[self completeReply:copy taskID:taskID];});return;}
     if(![self.task[@"id"] isEqual:taskID]||![@[@"preheating",@"waitingSale",@"sending",@"unknown"] containsObject:self.task[@"state"]])return;
     NSString *state=receipt[@"state"];
+    [self copyRetryFields:receipt];
     if(![receipt[@"terminal"] boolValue]){
         NSArray *stages=@[@"preheating",@"waitingSale",@"sending"];
         NSUInteger current=[stages indexOfObject:self.task[@"state"]],next=[stages indexOfObject:state?:@""];
-        if(current==NSNotFound||next==NSNotFound||next<current)return;
-        self.task[@"state"]=state;
+        if(current==NSNotFound||next==NSNotFound)return;
+        // Re-confirming after due reports an earlier stage: keep the state,
+        // still show the newest message.
+        if(next>current)self.task[@"state"]=state;
         self.task[@"reason"]=receipt[@"message"]?:@"等待确认数据";
-        [self recordEvent:@"interface_stage" details:@{@"taskId":taskID,@"state":state,@"reason":self.task[@"reason"]}];return;
+        [self recordEvent:@"interface_stage" details:@{@"taskId":taskID,@"state":self.task[@"state"],@"reason":self.task[@"reason"],@"attempt":self.task[@"attempt"]?:@0,@"createCalls":self.task[@"createCalls"]?:@0,@"errorMsg":self.task[@"lastError"]?:@""}];return;
     }
     if(![@[@"apiSucceeded",@"failed",@"cancelled",@"unknown"] containsObject:state?:@""])state=@"unknown";
     [self.replyTimeout invalidate];self.replyTimeout=nil;
@@ -1029,7 +1077,7 @@ id WDGVisibleDetailController(NSString **reason) {
     self.task[@"reason"]=receipt[@"message"]?:@"接口结果待核对";
     self.task[@"apiSucceeded"]=receipt[@"apiSucceeded"]?:@NO;
     self.task[@"orderCount"]=receipt[@"orderCount"]?:@0;
-    [self recordEvent:@"interface_result" details:@{@"taskId":taskID,@"state":state,@"reason":self.task[@"reason"]}];
+    [self recordEvent:@"interface_result" details:@{@"taskId":taskID,@"state":state,@"reason":self.task[@"reason"],@"attempt":self.task[@"attempt"]?:@0,@"createCalls":self.task[@"createCalls"]?:@0,@"errorMsg":self.task[@"lastError"]?:@""}];
 }
 - (void)replyTimedOut:(NSTimer *)timer {
     if(timer!=self.replyTimeout)return;
@@ -1039,14 +1087,63 @@ id WDGVisibleDetailController(NSString **reason) {
     [self.preparedService expireUnresolvedTask:taskID];
     if([@[@"preheating",@"waitingSale"] containsObject:self.task[@"state"]]){[self cancelTask:@"确认数据等待超时，创建请求未发出"];return;}
     if(![self.task[@"state"] isEqual:@"sending"])return;
-    self.task[@"state"]=@"unknown";self.task[@"reason"]=@"创建接口暂未返回，订单结果待核对；未自动重试";
+    self.task[@"state"]=@"unknown";self.task[@"reason"]=@"创建接口暂未返回，订单结果待核对，可能已生成订单";
     [self recordEvent:@"interface_timeout" details:@{@"taskId":taskID}];
 }
-- (void)willResign:(NSNotification *)n {[self cancelTask:@"微店已切到后台或锁屏，请重新设置任务"] ;}
+- (void)copyRetryFields:(NSDictionary *)receipt {
+    for(NSString *key in @[@"attempt",@"createCalls",@"confirmCalls",@"retryWindowEndsAt",@"lastErrorCode",@"pendingRequests"])
+        if([receipt[key] isKindOfClass:NSNumber.class])self.task[key]=receipt[key];
+    if([receipt[@"lastError"] isKindOfClass:NSString.class])self.task[@"lastError"]=receipt[@"lastError"];
+}
+- (BOOL)taskAlive {
+    return [@[@"armed",@"firing",@"preheating",@"waitingSale",@"sending"] containsObject:self.task[@"state"]?:@""];
+}
+- (void)enteredBackground:(NSNotification *)n {
+    if(![self taskAlive])return;
+    NSDictionary *keep=WDGKeepAliveStatus();
+    [self recordEvent:@"app_background" details:@{@"taskId":self.task[@"id"]?:@"",@"state":self.task[@"state"]?:@"",@"keepAlive":keep[@"mode"]?:@"off"}];
+}
+- (void)enteringForeground:(NSNotification *)n {
+    if(![self taskAlive])return;
+    if([self.task[@"action"] isEqual:@"preheatOnce"])[self checkClockConsistency:nil];
+    [self recordEvent:@"app_foreground" details:@{@"taskId":self.task[@"id"]?:@"",@"state":self.task[@"state"]?:@""}];
+}
+// Wall clock vs a sleep-inclusive monotonic clock. Locking the phone no longer
+// looks like a clock change. A real jump (or SignificantTimeChange with a
+// jump) invalidates the native sample and falls back to phone time; the task
+// keeps running. trigger is non-nil when called from the system notification.
+- (void)checkClockConsistency:(NSString *)trigger {
+    if(![self taskAlive]||![self.task[@"action"] isEqual:@"preheatOnce"])return;
+    NSNumber *armedAt=self.task[@"armedAt"],*armedMono=self.task[@"armedMono"];
+    if(![armedAt isKindOfClass:NSNumber.class]||![armedMono isKindOfClass:NSNumber.class])return;
+    double wallElapsed=NSDate.date.timeIntervalSince1970-armedAt.doubleValue,monoElapsed=WDGMonotonicSeconds()-armedMono.doubleValue;
+    BOOL jumped=!isfinite(wallElapsed)||!isfinite(monoElapsed)||monoElapsed<0||fabs(wallElapsed-monoElapsed)>1.0;
+    if(jumped){[self fallBackToLocalClock:[NSString stringWithFormat:@"手机时间跳变约 %.1f 秒",isfinite(wallElapsed-monoElapsed)?wallElapsed-monoElapsed:0]];return;}
+    if(trigger)[self recordEvent:@"clock_notice" details:@{@"taskId":self.task[@"id"]?:@"",@"reason":trigger}];
+}
+- (void)fallBackToLocalClock:(NSString *)reason {
+    // Re-baseline first so one jump is handled exactly once.
+    self.task[@"armedAt"]=@(NSDate.date.timeIntervalSince1970);self.task[@"armedMono"]=@(WDGMonotonicSeconds());
+    NSString *taskID=self.task[@"id"]?:@"";
+    if([self.task[@"clockMode"] isEqual:@"native_recent"]){
+        NSTimeInterval announced=[self.task[@"announcedDueAt"] doubleValue];
+        self.task[@"clockMode"]=@"local_fallback";self.task[@"serverClockOk"]=@NO;
+        self.task[@"dueAt"]=@(announced);self.task[@"fireAt"]=@(announced-5);self.task[@"warmupAt"]=@(announced-5);
+        if([self.task[@"state"] isEqual:@"armed"])
+            WDGTaskGateArm(&_taskGate,MAX(NSDate.date.timeIntervalSince1970,announced-5),[self.task[@"lateLimit"] doubleValue]);
+        [self.preparedService updateDueAt:[NSDate dateWithTimeIntervalSince1970:announced]];
+    }
+    self.task[@"clockReason"]=reason;
+    self.task[@"reason"]=[NSString stringWithFormat:@"%@，旧校准样本已失效；改按手机本地时间继续执行",reason];
+    [self recordEvent:@"clock_fallback" details:@{@"taskId":taskID,@"reason":reason,@"clockMode":self.task[@"clockMode"]?:@"local"}];
+}
 - (void)clockChanged:(NSNotification *)n {
     if(!NSThread.isMainThread){dispatch_async(dispatch_get_main_queue(), ^{[self clockChanged:n];});return;}
+    // Invalidate the cached sample for new tasks. An armed task falls back to
+    // phone time only if the wall clock really jumped: this notification also
+    // fires at midnight and on time-zone changes, which must not move a sale.
     WDGInvalidateServerClock();
-    [self cancelTask:@"系统时间已变化，旧校准样本已失效，请重新确认任务"];
+    [self checkClockConsistency:@"系统时间变化通知"];
 }
 - (NSString *)exportReport:(NSError **)error {
     NSMutableDictionary *data=[self.status mutableCopy];

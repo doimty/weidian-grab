@@ -27,21 +27,18 @@ FOUNDATION_EXPORT NSString * const WDGBuildID;
 // confirmation page the app produces afterwards.
 - (BOOL)armAt:(NSDate *)date action:(NSString *)action payType:(NSNumber * _Nullable)payType error:(NSError **)error;
 - (BOOL)armCartAt:(NSDate *)date maximumTotal:(NSDecimalNumber *)maximumTotal error:(NSError **)error;
-// lanes: 1 keeps the tested single submission; 2 races two independent
-// CreateOrder requests for the same cart template. The server may create more
-// than one order. Validated before any request is sent.
+// lanes: 1 (default), 2 or 4 independent CreateOrder requests per wave for the
+// same cart template. The server may create more than one order.
 - (BOOL)armCartAt:(NSDate *)date maximumTotal:(NSDecimalNumber *)maximumTotal concurrentLanes:(NSUInteger)lanes error:(NSError **)error;
 // Freeze Review's mode/offset. Confirmation re-reads native state; a changed
 // native offset requires a new Review, while displayed local mode stays local.
 - (BOOL)armCartAt:(NSDate *)date maximumTotal:(NSDecimalNumber *)maximumTotal concurrentLanes:(NSUInteger)lanes clockSnapshot:(NSDictionary *)clockSnapshot error:(NSError **)error;
 - (void)cancelTask:(NSString *)reason;
-// Bounded resend: applies to cart tasks only. The service stops on success or
-// on any unknown/timeout result; only definite business rejections resend.
-- (void)setRetryEnabled:(BOOL)enabled attempts:(NSUInteger)attempts;
-// Cap on total CreateOrder calls for one cart task: lanes x attempts never
-// exceeds 3, so the "at most N orders" promise on the confirm sheet holds
-// even if a retry is misclassified. Single lane keeps its configured attempts.
-FOUNDATION_EXPORT NSUInteger WDGEffectiveRetryAttempts(NSUInteger lanes, NSUInteger attempts);
+// Cart-task retry. ON by default and persisted. window is the number of
+// seconds after the due time during which failed or hung CreateOrder waves are
+// re-sent (~0.3 s apart, at most 200 calls): 10 / 30 / 60 (default) / 120.
+// Applies to the next armed task.
+- (void)setRetryEnabled:(BOOL)enabled window:(NSTimeInterval)window;
 - (NSString * _Nullable)exportReport:(NSError **)error;
 @end
 

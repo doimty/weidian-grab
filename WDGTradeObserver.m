@@ -705,7 +705,7 @@ static BOOL WDGInterfaceReady(NSString *sampleKey, NSNumber *payType, NSString *
     if (!WDGInstalled) WDG_NOT_READY(@"观察器尚未安装");
     WDGObserverCandidate *candidate=WDGPublishedCandidate;
     if (!sampleKey.length || ![candidate.sampleKey isEqualToString:sampleKey]) WDG_NOT_READY(@"缺少当前样本或样本已变化");
-    if (UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) WDG_NOT_READY(@"请保持微店在前台");
+    if (UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) WDG_NOT_READY(@"请在微店前台打开订单确认页");
     id page=candidate.boundPage,vm=candidate.viewModel;
     // Visible page is needed only while collecting/confirming the template.
     // The eventual network Service invocation holds no page or controller.

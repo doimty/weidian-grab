@@ -694,11 +694,25 @@ static const CGFloat kWDGMenuCancelGap=8;
     else if(items.count){NSDictionary *first=items.firstObject;self.productLabel.text=first[@"title"]?:@"购物车商品";self.detailLabel.text=[NSString stringWithFormat:@"%@ · %@ × %@%@",source,first[@"skuTitle"]?:@"未选规格",first[@"quantity"]?:@"?",items.count>1?[NSString stringWithFormat:@" · 共 %lu 条",(unsigned long)items.count]:@""];}
     else {self.productLabel.text=@"选择要抢的商品";self.detailLabel.text=@"跟随购物车勾选 · 点此手动指定";}
     BOOL active=[@[@"armed",@"firing",@"preheating",@"waitingSale",@"sending"] containsObject:phase],unknown=[phase isEqual:@"unknown"];
-    if([@[@"armed",@"waitingSale"] containsObject:phase]){NSTimeInterval s=MAX(0,[task[@"dueAt"] doubleValue]-NSDate.date.timeIntervalSince1970);self.statusLabel.text=[NSString stringWithFormat:@"距离开抢 %02ld:%02ld:%02ld · 保持前台",(long)(s/3600),(long)((NSInteger)s/60%60),(long)((NSInteger)s%60)];}
-    else self.statusLabel.text=@{@"idle":@"待准备 · 保持微店前台",@"firing":@"准备中 · 正在提交",@"preheating":@"正在确认商品",@"sending":@"已提交 · 等待结果",@"apiSucceeded":@"接口已返回成功 · 请核对订单",@"failed":@"本次未完成",@"cancelled":@"任务已取消",@"fired":@"本地演练完成",@"unknown":@"订单结果待核对"}[phase]?:@"待准备";
+    // Keep-alive is shown honestly: audio keeps a locked phone running; without
+    // it iOS only grants a background task of roughly 30 seconds.
+    NSDictionary *keep=[state[@"keepAlive"] isKindOfClass:NSDictionary.class]?state[@"keepAlive"]:@{};
+    NSString *keepText=[keep[@"mode"] isEqual:@"audio"]?@"后台保活：音频":@"后台保活受限，约30秒";
+    NSUInteger attempt=[task[@"attempt"] unsignedIntegerValue];
+    NSTimeInterval windowLeft=[task[@"retryWindowEndsAt"] isKindOfClass:NSNumber.class]?[task[@"retryWindowEndsAt"] doubleValue]-NSDate.date.timeIntervalSince1970:-1;
+    if([@[@"armed",@"waitingSale"] containsObject:phase]){NSTimeInterval s=MAX(0,[task[@"dueAt"] doubleValue]-NSDate.date.timeIntervalSince1970);self.statusLabel.text=[NSString stringWithFormat:@"距离开抢 %02ld:%02ld:%02ld · %@",(long)(s/3600),(long)((NSInteger)s/60%60),(long)((NSInteger)s%60),keepText];}
+    else if([phase isEqual:@"sending"]&&attempt>0)self.statusLabel.text=windowLeft>0?[NSString stringWithFormat:@"第 %lu 次提交 · 重试剩余 %.0f 秒",(unsigned long)attempt,ceil(windowLeft)]:[NSString stringWithFormat:@"第 %lu 次提交 · 等待结果",(unsigned long)attempt];
+    else if([phase isEqual:@"preheating"]&&windowLeft>0&&[task[@"dueAt"] doubleValue]<=NSDate.date.timeIntervalSince1970)self.statusLabel.text=[NSString stringWithFormat:@"到点确认中 · 重试剩余 %.0f 秒",ceil(windowLeft)];
+    else self.statusLabel.text=@{@"idle":@"待准备",@"firing":@"准备中 · 正在提交",@"preheating":@"正在确认商品",@"sending":@"已提交 · 等待结果",@"apiSucceeded":@"接口已返回成功 · 请核对订单",@"failed":@"本次未完成",@"cancelled":@"任务已取消",@"fired":@"本地演练完成",@"unknown":@"订单结果待核对"}[phase]?:@"待准备";
     NSUInteger lanes=(active||unknown)?MAX((NSUInteger)1,[task[@"concurrentLanes"] unsignedIntegerValue]):self.concurrentLanes;
-    self.lanesBadge.hidden=lanes!=2;
-    NSString *reason=task[@"reason"];
+    self.lanesBadge.text=[NSString stringWithFormat:@"%lu 路并发 · 可能重复下单",(unsigned long)lanes];
+    self.lanesBadge.hidden=lanes<2;
+    NSString *reason=[task[@"reason"] isKindOfClass:NSString.class]?task[@"reason"]:@"";
+    NSString *lastError=[task[@"lastError"] isKindOfClass:NSString.class]?task[@"lastError"]:@"";
+    if(lastError.length&&(active||unknown||[phase isEqual:@"failed"])&&[reason rangeOfString:lastError].location==NSNotFound)
+        reason=reason.length?[NSString stringWithFormat:@"%@\n最近错误：%@",reason,lastError]:[@"最近错误：" stringByAppendingString:lastError];
+    if(active&&![keep[@"mode"] isEqual:@"audio"]&&[keep[@"audioIssue"] length])
+        reason=[reason stringByAppendingFormat:@"%@后台保活：%@",reason.length?@"\n":@"",keep[@"audioIssue"]];
     self.statusDetail.text=reason;self.statusDetail.hidden=!reason.length;
     UIColor *statusColor=[phase isEqual:@"apiSucceeded"]?UIColor.systemGreenColor:((unknown||[phase isEqual:@"failed"])?UIColor.systemOrangeColor:[self accent]);
     self.statusDot.backgroundColor=statusColor;self.statusLabel.textColor=UIColor.secondaryLabelColor;
@@ -984,16 +998,22 @@ static const CGFloat kWDGMenuCancelGap=8;
     NSDictionary *first=items.firstObject;
     NSMutableDictionary *productRow=[WDGSheetRow(@"商品",[NSString stringWithFormat:@"%@ · %@ × %@%@",first[@"title"]?:@"商品",first[@"skuTitle"]?:@"未选规格",first[@"quantity"]?:@"?",items.count>1?[NSString stringWithFormat:@" · 共 %lu 条",(unsigned long)items.count]:@""],NO) mutableCopy];
     productRow[@"middle"]=@YES;
-    NSString *footnote=lanes>1?[NSString stringWithFormat:@"可能重复下单：同商品最多 %lu 单，总扣款上限 ¥%@；单笔实付超过最高实付即停止提交。首个成功不会撤销其余已发请求",(unsigned long)lanes,[self formattedAmount:total]]:@"到点创建 1 次真实订单，实付超过最高实付即停止提交，不打开支付链接";
-    NSNumber *retryAttempts=WDGCore.shared.status[@"retryAttempts"];
-    NSUInteger cfgAttempts=retryAttempts.unsignedIntegerValue?:3;
-    NSUInteger totalSends=lanes*WDGEffectiveRetryAttempts(lanes,cfgAttempts);
-    if([WDGCore.shared.status[@"retryEnabled"] boolValue]) footnote=[footnote stringByAppendingFormat:@"；明确未建单时最多发送 %lu 次，结果未知则不再重发",(unsigned long)totalSends];
+    NSDictionary *core=WDGCore.shared.status;
+    BOOL retryOn=[core[@"retryEnabled"] boolValue];
+    NSUInteger window=[core[@"retryWindow"] unsignedIntegerValue]?:60,maxCalls=[core[@"retryMaxCalls"] unsignedIntegerValue]?:200;
+    BOOL audio=[core[@"keepAlive"][@"audioDeclared"] boolValue];
+    NSMutableString *footnote=[NSMutableString string];
+    if(lanes>1)[footnote appendFormat:@"每次同时发出 %lu 路请求，可能重复下单（单笔上限 ¥%@，%lu 路合计 ¥%@）。",(unsigned long)lanes,[self formattedAmount:maximum],(unsigned long)lanes,[self formattedAmount:total]];
+    [footnote appendString:@"到点直接创建订单，实付超过最高实付即停止，不打开支付链接。"];
+    if(retryOn)[footnote appendFormat:@"失败或无响应会约每 0.3 秒重试，直到成功、售罄等明确失败或 %lu 秒重试窗口结束（最多 %lu 次请求）。结果未知的请求可能已生成额外的未付款订单，请到微店订单列表核对。",(unsigned long)window,(unsigned long)maxCalls];
+    else [footnote appendString:@"未开启自动重试：只提交一次。"];
+    [footnote appendString:audio?@"切到后台或锁屏时用静音音频保活，任务继续执行。":@"微店未声明后台音频，切到后台约 30 秒后可能被系统挂起；在此期间任务照常执行。"];
     NSString *sheetTitle=lanes>1?[NSString stringWithFormat:@"确认 %lu 路竞速任务",(unsigned long)lanes]:@"确认这笔任务";
-    NSString *primaryTitle=lanes>1?[NSString stringWithFormat:@"确认 %lu 路 · 接受最多%lu单",(unsigned long)lanes,(unsigned long)lanes]:@"确认单路 · 最多1单";
+    NSString *primaryTitle=lanes>1?[NSString stringWithFormat:@"确认 %lu 路 · 可能多单",(unsigned long)lanes]:@"确认并准备";
+    NSString *retryValue=retryOn?[NSString stringWithFormat:@"开 · 到点后 %lu 秒内",(unsigned long)window]:@"关 · 只提交一次";
     WDGSheetController *sheet=[WDGSheetController sheetWithTitle:sheetTitle
-        rows:@[productRow,WDGSheetRow(@"开抢",self.timeValue.text?:@"",NO),WDGSheetRow(@"最高实付",[NSString stringWithFormat:@"¥%@",[self formattedAmount:maximum]],YES),WDGSheetRow(@"并发",[NSString stringWithFormat:@"最多 %lu 单",(unsigned long)lanes],NO),WDGSheetRow(@"时钟",[self clockSummary:clock],NO)]
-        footnote:footnote warning:lanes>1
+        rows:@[productRow,WDGSheetRow(@"开抢",self.timeValue.text?:@"",NO),WDGSheetRow(@"最高实付",[NSString stringWithFormat:@"¥%@",[self formattedAmount:maximum]],YES),WDGSheetRow(@"并发",[NSString stringWithFormat:@"每次 %lu 路",(unsigned long)lanes],NO),WDGSheetRow(@"重试",retryValue,NO),WDGSheetRow(@"时钟",[self clockSummary:clock],NO)]
+        footnote:footnote warning:lanes>1||retryOn
         primaryTitle:primaryTitle
         primaryAction:^{NSArray *nowKeys=[[WDGCartSelectedLines() valueForKey:@"lineKey"] sortedArrayUsingSelector:@selector(compare:)];if(![key isEqual:WDGCartSnapshotKey()]||![keys isEqual:nowKeys]){[self alert:@"购物车目标已变化" message:@"请重新核对商品和规格。 "];return;}NSError *error=nil;if(![WDGCore.shared armCartAt:date maximumTotal:maximum concurrentLanes:lanes clockSnapshot:clock error:&error])[self alert:@"任务未设置" message:error.localizedDescription];}
         secondaryTitle:@"再看看"];
@@ -1033,6 +1053,16 @@ static const CGFloat kWDGMenuCancelGap=8;
     }
     [self presentMenuWithTitle:@"下单并发" subtitle:@"多路会对同一订单目标同时发出多个请求，可能分别成功并重复下单。最终确认会列出最多订单数及总扣款上限。" items:items];
 }
+- (void)chooseRetryWindow {
+    NSMutableArray<WDGMenuItem *> *items=[NSMutableArray array];
+    NSUInteger current=[WDGCore.shared.status[@"retryWindow"] unsignedIntegerValue]?:60;
+    for(NSNumber *value in @[@10,@30,@60,@120]){
+        NSUInteger seconds=value.unsignedIntegerValue;
+        NSString *title=seconds==60?@"60 秒（默认）":[NSString stringWithFormat:@"%lu 秒",(unsigned long)seconds];
+        [items addObject:[WDGMenuItem itemWithTitle:title checked:current==seconds destructive:NO action:^{[WDGCore.shared setRetryEnabled:YES window:(NSTimeInterval)seconds];[self refresh];}]];
+    }
+    [self presentMenuWithTitle:@"重试时长" subtitle:@"到点后在这段时间内持续重试，直到成功、售罄等明确失败或时间用完；结果未知时可能产生额外未付款订单。" items:items];
+}
 - (void)showMore {
     [self endEditing];
     NSMutableArray<WDGMenuItem *> *items=[NSMutableArray array];
@@ -1044,9 +1074,10 @@ static const CGFloat kWDGMenuCancelGap=8;
     WDGMenuItem *detail=[WDGMenuItem itemWithTitle:@"详情页直提" checked:NO destructive:NO action:^{[self scheduleDetailOnce];}];
     detail.enabled=detailReady&&self.primaryButton.enabled;[items addObject:detail];
     BOOL retryOn=[WDGCore.shared.status[@"retryEnabled"] boolValue];
-    NSUInteger cfgAttempts=[WDGCore.shared.status[@"retryAttempts"] unsignedIntegerValue]?:3;
-    NSUInteger totalSends=self.concurrentLanes*WDGEffectiveRetryAttempts(self.concurrentLanes,cfgAttempts);
-    [items addObject:[WDGMenuItem switchItemWithTitle:[NSString stringWithFormat:@"循环重发（最多发送 %lu 次）",(unsigned long)totalSends] on:retryOn handler:^(BOOL on){[WDGCore.shared setRetryEnabled:on attempts:3];[self refresh];}]];
+    NSUInteger window=[WDGCore.shared.status[@"retryWindow"] unsignedIntegerValue]?:60;
+    [items addObject:[WDGMenuItem switchItemWithTitle:@"失败自动重试（默认开）" on:retryOn handler:^(BOOL on){[WDGCore.shared setRetryEnabled:on window:window];[self refresh];}]];
+    WDGMenuItem *duration=[WDGMenuItem itemWithTitle:[NSString stringWithFormat:@"重试时长 · %lu 秒",(unsigned long)window] checked:NO destructive:NO action:^{[self chooseRetryWindow];}];
+    duration.enabled=retryOn;duration.showsChevron=YES;[items addObject:duration];
     BOOL adsOn=[WDGCore.shared.status[@"ads"][@"enabled"] boolValue];
     [items addObject:[WDGMenuItem switchItemWithTitle:@"去广告" on:adsOn handler:^(BOOL on){[WDGCore.shared setAdsEnabled:on];}]];
     [self presentMenuWithTitle:@"更多" subtitle:detailReady?nil:(detailReason?:@"详情页直提只在商品详情页可用") items:items];

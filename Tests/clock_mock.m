@@ -224,7 +224,7 @@ static void FixtureWithBadSharedABI(void (^body)(void)) {
 static NSDictionary *FixtureMathSample(double offset, NSTimeInterval age,
                                        NSTimeInterval wallSkew) {
     NSTimeInterval wall = NSDate.date.timeIntervalSince1970;
-    NSTimeInterval uptime = NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval uptime = WDGMonotonicSeconds();
     return @{
         @"valid": @YES,
         @"offsetMs": @(offset),

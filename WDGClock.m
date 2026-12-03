@@ -4,6 +4,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <math.h>
 #import <string.h>
+#import <time.h>
 
 // Buyer 7.9.62 offline evidence:
 // currentServerTime 0x10587bdd8 = local wall ms + timeOffsetMS.
@@ -25,7 +26,8 @@ static BOOL gRequireNewMarker;
 static NSUInteger gClockGeneration;
 
 static double WGCWallMs(void) { return NSDate.date.timeIntervalSince1970 * 1000.0; }
-static double WGCUptime(void) { return NSProcessInfo.processInfo.systemUptime; }
+double WDGMonotonicSeconds(void) { return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC)/1e9; }
+static double WGCUptime(void) { return WDGMonotonicSeconds(); }
 static const char *WGCUnqualified(const char *type) {
     if (!type) return "";
     while (*type && strchr("rnNoORV", *type)) ++type;

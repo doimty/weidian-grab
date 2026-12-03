@@ -1,0 +1,37 @@
+name: publish-test-deb
+
+on:
+  push:
+    branches: [fix/retry-background-20261204]
+    paths: [.github/workflows/publish-test.yml]
+
+env:
+  RUN_ID: '47222224833'
+  TAG: v0.10.0-test1
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: weidian-grab-roothide-0.10.0
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: art
+      - name: Create prerelease with deb
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          deb=$(find art -name '*.deb' | head -1)
+          test -s "$deb"
+          sha256sum "$deb"
+          gh release create "$TAG" "$deb" --repo "$GITHUB_REPOSITORY" \
+            --prerelease --target "$GITHUB_SHA" \
+            --title "WeidianGrab $TAG (test build)" \
+            --notes "Test build from run ${{ env.RUN_ID }}, branch fix/retry-background-20261204. Not device-tested."

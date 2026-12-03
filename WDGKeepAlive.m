@@ -3,7 +3,9 @@
 #import <AVFoundation/AVFoundation.h>
 
 static BOOL gRunning;
-static UIBackgroundTaskIdentifier gTask = UIBackgroundTaskInvalid;
+// UIBackgroundTaskInvalid is not a compile-time constant; track validity apart.
+static UIBackgroundTaskIdentifier gTask;
+static BOOL gHasTask;
 static NSUInteger gRenewals;
 static AVAudioPlayer *gPlayer;
 static NSString *gAudioReason = @"";
@@ -26,13 +28,13 @@ static NSData *WDGSilentWAV(void) {
     return d;
 }
 static void WDGEndTask(void) {
-    if (gTask!=UIBackgroundTaskInvalid) {
-        UIBackgroundTaskIdentifier task=gTask;gTask=UIBackgroundTaskInvalid;
+    if (gHasTask) {
+        UIBackgroundTaskIdentifier task=gTask;gHasTask=NO;gTask=UIBackgroundTaskInvalid;
         [UIApplication.sharedApplication endBackgroundTask:task];
     }
 }
 static void WDGBeginTask(void) {
-    if (!gRunning || gTask!=UIBackgroundTaskInvalid) return;
+    if (!gRunning || gHasTask) return;
     gTask=[UIApplication.sharedApplication beginBackgroundTaskWithName:@"WeidianGrab.task" expirationHandler:^{
         // Expiring: end it (required) and immediately ask for a new one. iOS
         // may or may not grant more time; with audio the process stays alive.
@@ -41,6 +43,7 @@ static void WDGBeginTask(void) {
             if (gRunning) {++gRenewals;WDGBeginTask();}
         });
     }];
+    gHasTask=gTask!=UIBackgroundTaskInvalid;
 }
 static void WDGStartAudio(void) {
     if (gPlayer.playing) return;
@@ -97,7 +100,7 @@ void WDGKeepAliveStop(void) {
     WDGEndTask();
 }
 NSDictionary *WDGKeepAliveStatus(void) {
-    BOOL declared=WDGAudioDeclared(),playing=gPlayer.playing,task=gTask!=UIBackgroundTaskInvalid;
+    BOOL declared=WDGAudioDeclared(),playing=gPlayer.playing,task=gHasTask;
     NSString *mode=!gRunning?@"off":(playing?@"audio":@"backgroundTask");
     NSString *reason=!gRunning?@"":(playing?@"后台保活：静音音频":
         [NSString stringWithFormat:@"后台保活受限，约30秒%@",gAudioReason.length?[NSString stringWithFormat:@"（%@）",gAudioReason]:@""]);

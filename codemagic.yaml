@@ -1,0 +1,84 @@
+# Fallback CI on Codemagic (mac_mini_m2). Mirrors .github/workflows/build.yml:
+# pinned RootHide Theos + pinned iPhoneOS16.5 SDK (measured SHA256), mock tests,
+# then the exact roothide package. No signing, no publishing beyond artifacts.
+workflows:
+  weidian-grab-roothide:
+    name: WeidianGrab roothide deb
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: 16.4
+      vars:
+        THEOS_PACKAGE_SCHEME: roothide
+        FINALPACKAGE: "1"
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        PACKAGE_VERSION: "0.10.0"
+        THEOS_COMMIT: 88506b2c22e9e07dd4ed055f23c9e398a117a2c7
+        THEOS_TREE: 1828317baefa9a1b29a63191d7e7622f8274cf09
+        SDK_NAME: iPhoneOS16.5.sdk
+        SDK_URL: https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+        SDK_SHA256: 5e0fd3f01266cce4ce012d4a99b38eb56578fca40d09edc81cd83dee958202fb
+        SDK_ACTUAL_VERSION: "16.4"
+    triggering:
+      events: []
+    scripts:
+      - name: Install packaging tools
+        script: |
+          set -euo pipefail
+          for formula in dpkg ldid make libplist; do
+            brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
+      - name: Prepare pinned RootHide Theos and SDK
+        script: |
+          set -euo pipefail
+          export THEOS="$CM_BUILD_DIR/.ci-theos"
+          echo "THEOS=$THEOS" >> "$CM_ENV"
+          git init "$THEOS"
+          git -C "$THEOS" remote add origin https://github.com/roothide/theos.git
+          git -C "$THEOS" fetch --depth 1 origin "$THEOS_COMMIT"
+          git -C "$THEOS" checkout --detach FETCH_HEAD
+          test "$(git -C "$THEOS" rev-parse HEAD)" = "$THEOS_COMMIT"
+          test "$(git -C "$THEOS" rev-parse 'HEAD^{tree}')" = "$THEOS_TREE"
+          git -C "$THEOS" submodule sync --recursive
+          git -C "$THEOS" submodule update --init --recursive
+          archive="$TMPDIR/iPhoneOS16.5.sdk.tar.xz"
+          curl --fail --location --retry 3 --proto '=https' --tlsv1.2 --output "$archive" "$SDK_URL"
+          printf '%s  %s\n' "$SDK_SHA256" "$archive" | shasum -a 256 --check
+          mkdir -p "$THEOS/sdks"
+          tar -xJf "$archive" -C "$THEOS/sdks"
+          test -f "$THEOS/sdks/$SDK_NAME/SDKSettings.json"
+          printf '#define WDG_BUILD_ID "%s"\n' "$(git rev-parse HEAD | cut -c1-12)" > WDGBuild.h
+      - name: Mock and state tests
+        script: |
+          set -euo pipefail
+          for t in task_gate_test service_state_test; do
+            xcrun --sdk macosx clang -std=c11 -Wall -Wextra -Werror -UNDEBUG Tests/$t.c -o "$TMPDIR/$t"
+            "$TMPDIR/$t"
+          done
+          xcrun --sdk macosx clang -fobjc-arc -fblocks -Wall -Wextra -Werror -Wno-unused-parameter \
+            -framework Foundation Tests/cart_preheat_mock.m WDGCart.m WDGOrderService.m -o "$TMPDIR/cart"
+          "$TMPDIR/cart" 2>&1 | tee cart-preheat-tests.log
+          xcrun --sdk macosx clang -fobjc-arc -fblocks -Wall -Wextra -Werror -Wno-unused-parameter \
+            -framework Foundation Tests/clock_mock.m WDGClock.m -o "$TMPDIR/clock"
+          "$TMPDIR/clock" 2>&1 | tee clock-tests.log
+          xcrun --sdk macosx clang -fobjc-arc -fblocks -Wall -Wextra -Werror -Wno-unused-parameter \
+            -framework Foundation Tests/ads_mock.m WDGAds.m -o "$TMPDIR/ads"
+          "$TMPDIR/ads" 2>&1 | tee ads-tests.log
+      - name: Build package
+        script: |
+          set -euo pipefail
+          export PATH="$(brew --prefix make)/libexec/gnubin:$THEOS/bin:$PATH"
+          rm -rf packages
+          make clean TARGET=iphone:clang:16.5:15.0 SYSROOT="$THEOS/sdks/$SDK_NAME" 2>&1 | tee build.log
+          make package messages=yes FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
+            TARGET=iphone:clang:16.5:15.0 SYSROOT="$THEOS/sdks/$SDK_NAME" 2>&1 | tee -a build.log
+          test -s "packages/com.koudai.weidian.grab_${PACKAGE_VERSION}_iphoneos-arm64e.deb"
+          python3 scripts/validate_deb.py "packages/com.koudai.weidian.grab_${PACKAGE_VERSION}_iphoneos-arm64e.deb" \
+            --version "$PACKAGE_VERSION" --expected-sdk "$SDK_ACTUAL_VERSION" --output manifest.json
+    artifacts:
+      - packages/*.deb
+      - manifest.json
+      - build.log
+      - cart-preheat-tests.log
+      - clock-tests.log
+      - ads-tests.log

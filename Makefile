@@ -12,9 +12,9 @@ INSTALL_TARGET_PROCESSES = WDBuyerUniv
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = WeidianGrab
-WeidianGrab_FILES = Tweak.x WDGCore.m WDGPanel.m WDGTradeObserver.m WDGOrderService.m WDGCart.m WDGClock.m WDGAds.m
+WeidianGrab_FILES = Tweak.x WDGCore.m WDGPanel.m WDGTradeObserver.m WDGOrderService.m WDGCart.m WDGClock.m WDGAds.m WDGKeepAlive.m
 WeidianGrab_CFLAGS = -fobjc-arc
-WeidianGrab_FRAMEWORKS = Foundation UIKit
+WeidianGrab_FRAMEWORKS = Foundation UIKit AVFoundation
 WeidianGrab_LIBRARIES = substrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk

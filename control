@@ -1,8 +1,8 @@
 Package: com.koudai.weidian.grab
 Name: WeidianGrab
-Version: 0.9.19
+Version: 0.10.0
 Architecture: iphoneos-arm64
-Description: 微店 7.9.62 购物车预热直提：悬浮面板配置、到点确认后直接调用 CreateOrder 接口
+Description: 微店 7.9.62 购物车预热直提：悬浮面板配置，到点确认后直接调用 CreateOrder 接口，失败在窗口内自动重试，后台保活
 Maintainer: doimty
 Author: doimty
 Section: Tweaks

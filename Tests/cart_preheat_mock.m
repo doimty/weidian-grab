@@ -43,6 +43,9 @@ static NSMutableArray *CreateRequestModels;
 static NSMutableArray *CreateConfirmationModels;
 static NSMutableArray *ConvertedConfirmationModels;
 static NSUInteger ExpectedCreateLanes;
+static NSUInteger MaxCreatesInFlight;
+static BOOL ConfirmRepeatLast;
+static BOOL CreateRepeatLast;
 static NSUInteger NativeCreatesInFlight;
 static NSUInteger MaximumNativeCreatesInFlight;
 static void (^CreateObserved)(NSUInteger lane);
@@ -423,6 +426,20 @@ typedef void (^NativeReply)(BOOL, id, id);
 @end
 @implementation WDGFixtureTransportError
 @end
+// Shape of the native WDNErrorDO business error: code + msg getters.
+@interface WDGFixtureServerError : NSObject
+@property(nonatomic) long long code;
+@property(nonatomic, copy) NSString *msg;
+@end
+@implementation WDGFixtureServerError
+@end
+// Alternate getter names (int errorCode / NSString message) must also be read.
+@interface WDGFixtureAltError : NSObject
+@property(nonatomic) int errorCode;
+@property(nonatomic, copy) NSString *message;
+@end
+@implementation WDGFixtureAltError
+@end
 
 static NSMutableArray<WDGFixtureStep *> *ConfirmSteps;
 static WDGFixtureStep *CreateStep;
@@ -485,6 +502,10 @@ static void FixtureCheckNativeRequest(id request) {
     FixtureCheckNativeRequest(request);
     [ConfirmRequests addObject:request.yy_modelToJSONObject];
     if (ConfirmCalls > ConfirmSteps.count) {
+        if (ConfirmRepeatLast && ConfirmSteps.count) {
+            FixtureDeliver(ConfirmSteps.lastObject, result);
+            return;
+        }
         NativeViolation = @"unexpected Confirm invocation (script exhausted)";
         return;
     }
@@ -518,10 +539,12 @@ static void FixtureCheckNativeRequest(id request) {
     if (ExpectedDueAt && [NSDate.date compare:ExpectedDueAt] == NSOrderedAscending) {
         NativeViolation = @"Create was sent before dueAt";
     }
-    if (CreateCalls > ExpectedCreateLanes || NativeCreatesInFlight > 2) {
-        NativeViolation = @"Create exceeded configured lanes or two simultaneous requests";
+    if (CreateCalls > ExpectedCreateLanes || NativeCreatesInFlight > MaxCreatesInFlight) {
+        NativeViolation = @"Create exceeded the expected call count or simultaneous requests";
     }
-    WDGFixtureStep *step = CreateSteps ? (lane < CreateSteps.count ? CreateSteps[lane] : nil) : CreateStep;
+    WDGFixtureStep *step = CreateSteps
+        ? (lane < CreateSteps.count ? CreateSteps[lane] : (CreateRepeatLast ? CreateSteps.lastObject : nil))
+        : CreateStep;
     if (!step) {
         NativeViolation = @"unexpected Create invocation (lane script exhausted)";
         return;
@@ -698,9 +721,64 @@ static WDGFixtureRun *FixturePrepare(VDTradeConfirmOrderRequestDO *request,
     REQUIRE([service configureCartDueAt:run.dueAt
         maximumTotal:[NSDecimalNumber decimalNumberWithString:@"100.00"] error:&error] && !error,
         [NSString stringWithFormat:@"future subsecond dueAt must be usable in fixture: %@", error]);
+    // Production pacing is 0.3 s waves / 8 s wave timeout / 60 s window; the
+    // fixture keeps the same state machine with a compressed clock.
+    WDGRetryTiming timing = WDGDefaultRetryTiming();
+    timing.createInterval = 0.02;
+    timing.jitter = 0;
+    timing.confirmInterval = 0.02;
+    timing.preheatConfirmInterval = 0.02;
+    timing.waveTimeout = 0.12;
+    timing.confirmTimeout = 0.12;
+    error = nil;
+    REQUIRE([service configureTiming:timing error:&error] && !error,
+            [NSString stringWithFormat:@"fixture timing rejected: %@", error]);
+    error = nil;
+    REQUIRE([service configureRetryEnabled:YES window:0.30 error:&error] && !error,
+            [NSString stringWithFormat:@"fixture retry window rejected: %@", error]);
     ExpectedDueAt = run.dueAt;
     [Runs addObject:run];
     return run;
+}
+static void FixtureConfigureRetry(WDGFixtureRun *run, BOOL enabled, NSTimeInterval window) {
+    NSError *error = nil;
+    REQUIRE([run.service configureRetryEnabled:enabled window:window error:&error] && !error,
+            [NSString stringWithFormat:@"configure retry failed: %@", error]);
+}
+static WDGFixtureStep *FixtureServerFailure(long long code, NSString *msg) {
+    WDGFixtureServerError *error = [WDGFixtureServerError new];
+    error.code = code;
+    error.msg = msg;
+    WDGFixtureStep *step = [WDGFixtureStep success:nil];
+    step.ok = NO;
+    step.error = error;
+    return step;
+}
+static WDGFixtureStep *FixtureTransportFailure(void) {
+    WDGFixtureTransportError *error = [WDGFixtureTransportError new];
+    error.originError = [NSError errorWithDomain:NSURLErrorDomain code:-1001 userInfo:nil];
+    error.code = 8;
+    WDGFixtureStep *step = [WDGFixtureStep success:nil];
+    step.ok = NO;
+    step.error = error;
+    return step;
+}
+static WDGFixtureStep *FixtureHangingCreate(void) {
+    WDGFixtureStep *step = [WDGFixtureStep success:@{@"order_id": @"fixture-unresolved"}];
+    step.hanging = YES;
+    return step;
+}
+static WDGFixtureStep *FixtureFailedCreate(void) {
+    WDGFixtureStep *step = [WDGFixtureStep success:nil];
+    step.ok = NO;
+    step.error = [NSError errorWithDomain:@"FixtureBusinessFailure" code:6 userInfo:nil];
+    return step;
+}
+static BOOL FixtureAnyMessageContains(WDGFixtureRun *run, NSString *needle) {
+    for (NSDictionary *receipt in run.receipts) {
+        if ([receipt[@"message"] rangeOfString:needle].location != NSNotFound) return YES;
+    }
+    return NO;
 }
 static BOOL FixtureSubmit(WDGFixtureRun *run, NSError **error) {
     return [run.service submitTask:run.taskID completion:^(NSDictionary *receipt) {
@@ -791,6 +869,9 @@ static void FixtureReset(void) {
     CreateConfirmationModels = [NSMutableArray array];
     ConvertedConfirmationModels = [NSMutableArray array];
     ExpectedCreateLanes = 1;
+    MaxCreatesInFlight = 2;
+    ConfirmRepeatLast = NO;
+    CreateRepeatLast = NO;
     NativeCreatesInFlight = 0;
     MaximumNativeCreatesInFlight = 0;
     CreateObserved = nil;
@@ -1143,17 +1224,40 @@ static void FixtureServiceCases(void) {
         REQUIRE(ConfirmCalls == 2 && CreateCalls == 1 && run.terminals.count == 1,
                 @"late first-stage duplicate restarted the driver");
     });
-    FixtureCase(@"service still blocked at due fails, no third Confirm or Create", ^{
+    FixtureCase(@"service cannot_submit at due re-confirms until open, then creates", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
         NSMutableDictionary *blocked = [FixtureConfirmation(request) mutableCopy];
         blocked[@"cannot_submit"] = @YES;
-        FixtureScript(@[[WDGFixtureStep success:blocked], [WDGFixtureStep success:blocked]]);
+        FixtureScript(@[[WDGFixtureStep success:blocked], [WDGFixtureStep success:blocked],
+                        [WDGFixtureStep success:blocked], [WDGFixtureStep success:blocked],
+                        [WDGFixtureStep success:FixtureConfirmation(request)]]);
         WDGFixtureRun *run = FixturePrepare(request, nil, 0.08);
         FixtureStart(run);
-        FixtureRequireState(run, @"failed");
-        FixturePump(0.025, nil);
-        REQUIRE(ConfirmCalls == 2 && CreateCalls == 0, @"persistent block caused Create or a third Confirm");
+        FixtureNoEarlyCreate(run);
+        REQUIRE(ConfirmCalls == 1, @"blocked preheat polled before due");
+        FixtureRequireState(run, @"apiSucceeded");
+        REQUIRE(ConfirmCalls == 5 && CreateCalls == 1, @"did not keep re-confirming until the sale opened");
+        for (NSUInteger i = 1; i < ConfirmDates.count; ++i)
+            REQUIRE([ConfirmDates[i] compare:run.dueAt] != NSOrderedAscending, @"re-confirm happened before due");
+        REQUIRE([CreateDates[0] compare:ConfirmDates.lastObject] != NSOrderedAscending, @"Create preceded the opening confirmation");
         FixtureNoResubmit(run);
+    });
+    FixtureCase(@"service cannot_submit for the whole window fails, zero Create", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        NSMutableDictionary *blocked = [FixtureConfirmation(request) mutableCopy];
+        blocked[@"cannot_submit"] = @YES;
+        FixtureScript(@[[WDGFixtureStep success:blocked]]);
+        ConfirmRepeatLast = YES;
+        WDGFixtureRun *run = FixturePrepare(request, nil, 0.06);
+        FixtureConfigureRetry(run, YES, 0.15);
+        FixtureStart(run);
+        FixtureRequireState(run, @"failed");
+        REQUIRE(CreateCalls == 0 && ConfirmCalls >= 3, @"window expiry created or stopped re-confirming early");
+        REQUIRE([run.terminals.lastObject[@"message"] rangeOfString:@"重试窗口"].location != NSNotFound,
+                @"window expiry reason missing");
+        NSUInteger confirms = ConfirmCalls;
+        FixturePump(0.06, nil);
+        REQUIRE(ConfirmCalls == confirms, @"confirm loop continued after the window ended");
     });
     FixtureCase(@"service delayed and duplicate native replies resolve once", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
@@ -1197,41 +1301,39 @@ static void FixtureServiceCases(void) {
         FixturePump(0.11, nil);
         REQUIRE(CreateCalls == 0, @"cancelled due timer sent Create");
     });
-    FixtureCase(@"service execution check turns NO before due", ^{
-        __block BOOL foreground = YES;
-        [WDGOrderService setExecutionAllowedCheck:^BOOL { return foreground; }];
-        @try {
-            VDTradeConfirmOrderRequestDO *request = FixtureRequest();
-            FixtureDefaultScript(request);
-            WDGFixtureRun *run = FixturePrepare(request, nil, 0.10);
-            FixtureStart(run);
-            FixtureNoEarlyCreate(run);
-            foreground = NO;
-            NSDictionary *receipt = FixtureFinish(run);
-            REQUIRE([@[@"failed", @"cancelled"] containsObject:receipt[@"state"]],
-                    @"background task did not fail/cancel before Create");
-            REQUIRE(CreateCalls == 0, @"background check was ignored at Create dispatch");
-        } @finally {
-            [WDGOrderService setExecutionAllowedCheck:^BOOL { return YES; }];
-        }
-    });
-    FixtureCase(@"service execution check NO at submit", ^{
+    FixtureCase(@"service background state no longer cancels (legacy check is ignored)", ^{
+        // The App used to pass applicationState==Active here. Execution must
+        // not depend on the foreground any more: the hook is a no-op.
         [WDGOrderService setExecutionAllowedCheck:^BOOL { return NO; }];
-        @try {
-            VDTradeConfirmOrderRequestDO *request = FixtureRequest();
-            FixtureDefaultScript(request);
-            WDGFixtureRun *run = FixturePrepare(request, nil, 0.08);
-            NSError *error = nil;
-            if (FixtureSubmit(run, &error)) {
-                NSDictionary *receipt = FixtureFinish(run);
-                REQUIRE(![receipt[@"apiSucceeded"] boolValue], @"NO execution check reported success");
-            } else {
-                REQUIRE(error != nil, @"blocked submit failed without an error");
-            }
-            REQUIRE(CreateCalls == 0, @"execution-denied task reached Create");
-        } @finally {
-            [WDGOrderService setExecutionAllowedCheck:^BOOL { return YES; }];
-        }
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureDefaultScript(request);
+        WDGFixtureRun *run = FixturePrepare(request, nil, 0.08);
+        FixtureStart(run);
+        FixtureNoEarlyCreate(run);
+        FixtureRequireState(run, @"apiSucceeded");
+        REQUIRE(ConfirmCalls == 1 && CreateCalls == 1, @"background state still blocked Confirm/Create");
+        [WDGOrderService setExecutionAllowedCheck:^BOOL { return YES; }];
+    });
+    FixtureCase(@"service late wake after due still fires inside the window", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureDefaultScript(request);
+        WDGFixtureRun *run = FixturePrepare(request, @3, 0.03);
+        ExpectedDueAt = nil;
+        FixturePump(0.09, nil); // the device "slept" through the due time
+        REQUIRE([run.dueAt timeIntervalSinceNow] < -0.04, @"fixture did not pass due");
+        FixtureStart(run);
+        FixtureRequireState(run, @"apiSucceeded");
+        REQUIRE(ConfirmCalls == 1 && CreateCalls == 1, @"late wake did not confirm and create immediately");
+    });
+    FixtureCase(@"service wake after the window refuses to start", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureDefaultScript(request);
+        WDGFixtureRun *run = FixturePrepare(request, @3, 0.02);
+        FixtureConfigureRetry(run, YES, 0.04);
+        FixturePump(0.10, nil);
+        NSError *error = nil;
+        REQUIRE(!FixtureSubmit(run, &error) && error, @"task outside its window was submitted");
+        REQUIRE(ConfirmCalls == 0 && CreateCalls == 0, @"expired task touched the native Service");
     });
     FixtureCase(@"service hanging Confirm expires; late replies never Create", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
@@ -1251,7 +1353,7 @@ static void FixtureServiceCases(void) {
         REQUIRE(CreateCalls == 0 && run.terminals.count == 1, @"expired Confirm late reply resumed submission");
         FixtureNoResubmit(run);
     });
-    FixtureCase(@"service Create timeout unknown, one late final response, no retry", ^{
+    FixtureCase(@"service backstop expiry with a hung Create is unknown, one late final response", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
         FixtureDefaultScript(request);
         CreateStep.hanging = YES;
@@ -1264,7 +1366,7 @@ static void FixtureServiceCases(void) {
         REQUIRE(run.terminals.count == 0, @"wrong task ID expired the task");
         [run.service expireUnresolvedTask:run.taskID];
         FixtureRequireState(run, @"unknown");
-        REQUIRE(run.terminals.count == 1 && CreateCalls == 1, @"Create timeout retried or duplicated terminal");
+        REQUIRE(run.terminals.count == 1 && CreateCalls == 1, @"backstop expiry sent more waves or duplicated terminal");
         NativeReply reply = CreateCallbacks[0];
         reply(YES, @{@"order_id": @"fixture-late-order"}, nil);
         reply(YES, @{@"order_id": @"fixture-late-order"}, nil);
@@ -1278,17 +1380,46 @@ static void FixtureServiceCases(void) {
         REQUIRE(request.payButtonType == 99, @"Create timeout/late result leaked temporary payment type");
         FixtureNoResubmit(run);
     });
-    FixtureCase(@"service FALSE Confirm with error is terminal failed", ^{
+    FixtureCase(@"service confirm error at preheat retries, payload never read, then creates", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
         WDGFixtureStep *confirm = [WDGFixtureStep success:[WDGFixturePoisonList new]];
         confirm.ok = NO;
         confirm.error = [NSError errorWithDomain:@"Fixture" code:1 userInfo:nil];
+        FixtureScript(@[confirm, confirm, [WDGFixtureStep success:FixtureConfirmation(request)]]);
+        WDGFixtureRun *run = FixturePrepare(request, nil, 0.15);
+        FixtureStart(run);
+        REQUIRE(FixturePump(0.12, ^BOOL { return ConfirmCalls == 3; }), @"preheat confirm error was not retried");
+        REQUIRE(CreateCalls == 0 && run.terminals.count == 0, @"confirm retry created early or ended the task");
+        FixtureRequireState(run, @"apiSucceeded");
+        REQUIRE(CreateCalls == 1 && UnknownReads == 0, @"failed Confirm consumed unknown success payload");
+        REQUIRE(FixtureAnyMessageContains(run, @"确认失败"), @"confirm error was not reported");
+    });
+    FixtureCase(@"service confirm timeout at preheat retries", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        WDGFixtureStep *hang = [WDGFixtureStep success:FixtureConfirmation(request)];
+        hang.hanging = YES;
+        FixtureScript(@[hang, [WDGFixtureStep success:FixtureConfirmation(request)]]);
+        WDGFixtureRun *run = FixturePrepare(request, nil, 0.20);
+        FixtureStart(run);
+        FixtureRequireState(run, @"apiSucceeded");
+        REQUIRE(ConfirmCalls == 2 && CreateCalls == 1, @"hung preheat confirm was not retried");
+        NativeReply late = ConfirmCallbacks[0];
+        late(YES, FixtureConfirmation(request), nil);
+        FixturePump(0.03, nil);
+        REQUIRE(CreateCalls == 1 && run.terminals.count == 1, @"late timed-out confirm triggered another Create");
+    });
+    FixtureCase(@"service confirm error for the whole window fails without Create", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        WDGFixtureStep *confirm = FixtureServerFailure(2001, @"系统繁忙，请稍后再试");
         FixtureScript(@[confirm]);
-        WDGFixtureRun *run = FixturePrepare(request, nil, 0.08);
+        ConfirmRepeatLast = YES;
+        WDGFixtureRun *run = FixturePrepare(request, nil, 0.05);
+        FixtureConfigureRetry(run, YES, 0.12);
         FixtureStart(run);
         FixtureRequireState(run, @"failed");
-        REQUIRE(CreateCalls == 0 && ModelConversions == 0 && UnknownReads == 0,
-                @"failed Confirm consumed unknown success payload");
+        REQUIRE(CreateCalls == 0 && ConfirmCalls >= 4, @"confirm error loop stopped early or created");
+        REQUIRE([run.terminals.lastObject[@"message"] rangeOfString:@"系统繁忙"].location != NSNotFound,
+                @"window end did not name the last error");
     });
     FixtureCase(@"service malformed Confirm response never reaches Create", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
@@ -1299,7 +1430,7 @@ static void FixtureServiceCases(void) {
         REQUIRE([@[@"failed", @"unknown"] containsObject:receipt[@"state"]] && CreateCalls == 0,
                 @"unknown Confirm response generated Create");
     });
-    FixtureCase(@"service Create failed BOOL,id,id callback resolves once", ^{
+    FixtureCase(@"service retry off: Create failed BOOL,id,id callback resolves once", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
         FixtureDefaultScript(request);
         CreateStep.ok = NO;
@@ -1307,6 +1438,7 @@ static void FixtureServiceCases(void) {
         CreateStep.error = [NSError errorWithDomain:@"Fixture" code:6 userInfo:nil];
         CreateStep.copies = 2;
         WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
+        FixtureConfigureRetry(run, NO, 60);
         FixtureStart(run);
         FixtureRequireState(run, @"failed");
         FixturePump(0.025, nil);
@@ -1435,6 +1567,147 @@ static void FixtureServiceCases(void) {
             object_setClass((id)native, savedMeta);
         }
     });
+    FixtureCase(@"retry busy failure retries then succeeds, code+msg recorded", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureDefaultScript(request);
+        CreateSteps = @[FixtureServerFailure(2001, @"当前人数过多，请稍后再试"),
+                        FixtureServerFailure(2001, @"当前人数过多，请稍后再试"),
+                        [WDGFixtureStep success:@{@"order_id": @"fixture-third"}]];
+        ExpectedCreateLanes = 3;
+        WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
+        FixtureStart(run);
+        FixtureRequireState(run, @"apiSucceeded");
+        REQUIRE(CreateCalls == 3 && ConfirmCalls == 1, @"busy failures were not retried exactly until success");
+        REQUIRE(FixtureAnyMessageContains(run, @"第 2 次：当前人数过多"), @"attempt number and server msg missing from progress");
+        REQUIRE(FixtureAnyMessageContains(run, @"2001"), @"server code missing from progress");
+        NSDictionary *terminal = run.terminals.lastObject;
+        REQUIRE([terminal[@"attempt"] unsignedIntegerValue] == 3 && [terminal[@"createCalls"] unsignedIntegerValue] == 3,
+                @"terminal attempt counters are wrong");
+        REQUIRE([terminal[@"lastError"] rangeOfString:@"当前人数过多"].location != NSNotFound, @"lastError not exposed");
+        for (NSUInteger i = 1; i < CreateDates.count; ++i)
+            REQUIRE([CreateDates[i] timeIntervalSinceDate:CreateDates[i - 1]] >= 0.015, @"retry did not honour the interval");
+        FixturePump(0.05, nil);
+        REQUIRE(CreateCalls == 3 && run.terminals.count == 1, @"success did not stop the loop");
+    });
+    FixtureCase(@"retry reads alternate WDNErrorDO getters (int errorCode / message)", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureDefaultScript(request);
+        WDGFixtureAltError *alt = [WDGFixtureAltError new];
+        alt.errorCode = 4031;
+        alt.message = @"活动太火爆";
+        WDGFixtureStep *busy = [WDGFixtureStep success:nil];
+        busy.ok = NO;
+        busy.error = alt;
+        CreateSteps = @[busy, [WDGFixtureStep success:@{@"order_id": @"fixture-alt"}]];
+        ExpectedCreateLanes = 2;
+        WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
+        FixtureStart(run);
+        FixtureRequireState(run, @"apiSucceeded");
+        REQUIRE(FixtureAnyMessageContains(run, @"活动太火爆（4031）"), @"alternate getters were not read");
+    });
+    for (NSString *terminalMessage in @[@"商品已售罄", @"库存不足", @"超过购买限制", @"请先完成实名认证"]) {
+        FixtureCase([@"retry terminal message stops: " stringByAppendingString:terminalMessage], ^{
+            VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+            FixtureDefaultScript(request);
+            CreateSteps = @[FixtureServerFailure(3001, terminalMessage)];
+            WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
+            FixtureStart(run);
+            FixtureRequireState(run, @"failed");
+            REQUIRE(CreateCalls == 1, @"terminal server message was retried");
+            REQUIRE([run.terminals.lastObject[@"message"] rangeOfString:terminalMessage].location != NSNotFound,
+                    @"terminal reason does not carry the server message");
+            FixturePump(0.05, nil);
+            REQUIRE(CreateCalls == 1 && run.terminals.count == 1, @"loop continued after a terminal message");
+        });
+    }
+    FixtureCase(@"retry transport/originError is retried, then succeeds", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureDefaultScript(request);
+        CreateSteps = @[FixtureTransportFailure(), FixtureTransportFailure(),
+                        [WDGFixtureStep success:@{@"order_id": @"fixture-after-transport"}]];
+        ExpectedCreateLanes = 3;
+        WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
+        FixtureStart(run);
+        FixtureRequireState(run, @"apiSucceeded");
+        REQUIRE(CreateCalls == 3, @"transport error was classified unknown and not retried");
+    });
+    FixtureCase(@"retry hung wave: next wave fires, late success stops everything", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureDefaultScript(request);
+        CreateSteps = @[FixtureHangingCreate()];
+        CreateRepeatLast = YES;
+        ExpectedCreateLanes = 50;
+        MaxCreatesInFlight = 50;
+        WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
+        FixtureStart(run);
+        REQUIRE(FixturePump(0.45, ^BOOL { return CreateCalls >= 2; }), @"hung wave blocked the next wave");
+        REQUIRE(run.terminals.count == 0 && NativeCreatesInFlight >= 2, @"hung wave ended the task");
+        REQUIRE([CreateDates[1] timeIntervalSinceDate:CreateDates[0]] >= 0.10, @"next wave fired before the wave timeout");
+        NSUInteger creates = CreateCalls;
+        NativeReply first = CreateCallbacks[0];
+        first(YES, @{@"order_id": @"fixture-late-first"}, nil);
+        NSDictionary *terminal = FixtureFinish(run);
+        REQUIRE([terminal[@"state"] isEqual:@"apiSucceeded"], @"late success from the hung wave was not reported");
+        REQUIRE([terminal[@"message"] rangeOfString:@"在途"].location != NSNotFound, @"pending extra-order risk not reported");
+        FixturePump(0.20, nil);
+        REQUIRE(CreateCalls == creates && run.terminals.count == 1, @"late success did not stop further waves");
+    });
+    FixtureCase(@"retry window expiry stops with failed and names the last error", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureDefaultScript(request);
+        CreateSteps = @[FixtureServerFailure(2001, @"当前人数过多")];
+        CreateRepeatLast = YES;
+        ExpectedCreateLanes = 200;
+        ConfirmRepeatLast = YES; // periodic refresh confirmations
+        WDGFixtureRun *run = FixturePrepare(request, @3, 0.06);
+        FixtureConfigureRetry(run, YES, 0.20);
+        FixtureStart(run);
+        FixtureRequireState(run, @"failed");
+        REQUIRE(CreateCalls >= 3, @"window ended before retrying");
+        NSString *message = run.terminals.lastObject[@"message"];
+        REQUIRE([message rangeOfString:@"重试窗口"].location != NSNotFound &&
+                [message rangeOfString:@"当前人数过多"].location != NSNotFound, @"window end reason incomplete");
+        for (NSDate *date in CreateDates)
+            REQUIRE([date timeIntervalSinceDate:run.dueAt] <= 0.20 + 0.03, @"Create sent after the window");
+        NSUInteger creates = CreateCalls;
+        FixturePump(0.06, nil);
+        REQUIRE(CreateCalls == creates, @"loop continued after the window");
+    });
+    FixtureCase(@"retry re-confirms after 5 consecutive failures and on 刷新 hint", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureScript(@[[WDGFixtureStep success:FixtureConfirmation(request)]]);
+        ConfirmRepeatLast = YES;
+        WDGFixtureStep *busy = FixtureServerFailure(2001, @"排队中");
+        CreateSteps = @[busy, busy, busy, busy, busy,
+                        FixtureServerFailure(2002, @"订单信息已变化，请刷新"),
+                        [WDGFixtureStep success:@{@"order_id": @"fixture-refreshed"}]];
+        ExpectedCreateLanes = 7;
+        WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
+        FixtureConfigureRetry(run, YES, 0.60);
+        FixtureStart(run);
+        REQUIRE(FixturePump(0.75, ^BOOL { return run.terminals.count > 0; }), @"refresh flow never finished");
+        FixtureValidateReceipts(run);
+        REQUIRE([run.terminals.lastObject[@"state"] isEqual:@"apiSucceeded"], @"refresh flow did not succeed");
+        REQUIRE(CreateCalls == 7 && ConfirmCalls == 3, @"expected one refresh after 5 failures and one after the 刷新 hint");
+    });
+    FixtureCase(@"retry stopRetrying ends the loop as cancelled", ^{
+        VDTradeConfirmOrderRequestDO *request = FixtureRequest();
+        FixtureDefaultScript(request);
+        CreateSteps = @[FixtureServerFailure(2001, @"当前人数过多")];
+        CreateRepeatLast = YES;
+        ExpectedCreateLanes = 200;
+        ConfirmRepeatLast = YES;
+        WDGFixtureRun *run = FixturePrepare(request, @3, 0.06);
+        FixtureStart(run);
+        REQUIRE(FixturePump(0.40, ^BOOL { return CreateCalls >= 2; }), @"retry did not start");
+        FixturePump(0.005, nil);
+        [run.service stopRetrying:@"用户取消任务"];
+        NSDictionary *terminal = FixtureFinish(run);
+        REQUIRE([@[@"cancelled", @"unknown"] containsObject:terminal[@"state"]], @"stop did not end the loop");
+        NSUInteger creates = CreateCalls;
+        FixturePump(0.06, nil);
+        REQUIRE(CreateCalls == creates, @"waves continued after stopRetrying");
+    });
 }
 
 static void FixtureLiveCartCases(void) {
@@ -1548,16 +1821,16 @@ static void FixtureAggregate(NSDictionary *receipt, NSString *state, NSUInteger 
             [NSString stringWithFormat:@"incorrect per-lane aggregate: %@", receipt]);
     REQUIRE(![receipt[@"paymentInvoked"] boolValue], @"aggregate invoked payment");
 }
-static WDGFixtureStep *FixtureHangingCreate(void) {
-    WDGFixtureStep *step = [WDGFixtureStep success:@{@"order_id": @"fixture-unresolved"}];
-    step.hanging = YES;
-    return step;
-}
-static WDGFixtureStep *FixtureFailedCreate(void) {
-    WDGFixtureStep *step = [WDGFixtureStep success:nil];
-    step.ok = NO;
-    step.error = [NSError errorWithDomain:@"FixtureBusinessFailure" code:6 userInfo:nil];
-    return step;
+// The first success stops the task at once; peers still in flight are counted
+// as pending in that terminal and may create extra orders.
+static void FixtureFirstSuccess(NSDictionary *receipt, NSUInteger lanes) {
+    REQUIRE([receipt[@"terminal"] boolValue] && [receipt[@"state"] isEqual:@"apiSucceeded"] &&
+            [receipt[@"apiSucceeded"] boolValue], [NSString stringWithFormat:@"wanted apiSucceeded, got %@", receipt]);
+    REQUIRE([receipt[@"concurrentLanes"] unsignedIntegerValue] == lanes &&
+            [receipt[@"successCallbacks"] unsignedIntegerValue] == 1,
+            [NSString stringWithFormat:@"first-success aggregate wrong: %@", receipt]);
+    REQUIRE([receipt[@"completedRequests"] unsignedIntegerValue] + [receipt[@"pendingRequests"] unsignedIntegerValue] ==
+            [receipt[@"createCalls"] unsignedIntegerValue], @"completed+pending disagrees with createCalls");
 }
 static void FixtureConcurrentCases(void) {
     FixtureCase(@"service lanes accepts only 1/2, remains immutable after submit", ^{
@@ -1576,7 +1849,7 @@ static void FixtureConcurrentCases(void) {
         REQUIRE(![run.service configureConcurrentLanes:1 error:&error] && error, @"active task accepted a lane change");
         FixtureNoEarlyCreate(run);
         NSDictionary *terminal = FixtureFinish(run);
-        FixtureAggregate(terminal, @"apiSucceeded", 2, 2, 2, 0);
+        FixtureFirstSuccess(terminal, 2);
         REQUIRE(CreateCalls == 2 && ConfirmCalls == 1, @"configuration rejection changed dispatch count");
         error = nil;
         REQUIRE(![run.service configureConcurrentLanes:1 error:&error] && error, @"settled task accepted reconfiguration");
@@ -1593,10 +1866,13 @@ static void FixtureConcurrentCases(void) {
         FixtureStart(run);
         FixtureNoEarlyCreate(run);
         REQUIRE(FixturePump(0.25, ^BOOL { return CreateCalls == 2; }), @"both lanes did not dispatch at due");
-        FixturePump(0.018, nil);
-        REQUIRE(run.terminals.count == 0 && NativeCreatesInFlight == 1, @"lane 0 success finished while lane 1 was pending");
         for (NSDate *date in CreateDates) REQUIRE([date compare:run.dueAt] != NSOrderedAscending, @"lane sent before due");
-        FixtureAggregate(FixtureFinish(run), @"apiSucceeded", 2, 2, 2, 0);
+        NSDictionary *terminal = FixtureFinish(run);
+        FixtureFirstSuccess(terminal, 2);
+        REQUIRE([terminal[@"pendingRequests"] unsignedIntegerValue] == 1 &&
+                [terminal[@"message"] rangeOfString:@"在途"].location != NSNotFound,
+                @"first success did not report the pending lane and its extra-order risk");
+        FixturePump(0.10, nil);
         REQUIRE(ConfirmCalls == 1 && CreateCalls == 2 && run.terminals.count == 1,
                 @"two-lane completion repeated warmup, Create or terminal");
         REQUIRE(request.payButtonType == run.savedPayButtonType, @"two-lane result mutated original payment type");
@@ -1613,7 +1889,7 @@ static void FixtureConcurrentCases(void) {
         FixtureStart(run);
         FixtureNoEarlyCreate(run);
         REQUIRE(ConfirmCalls == 1, @"lane count multiplied warmup Confirm");
-        FixtureAggregate(FixtureFinish(run), @"apiSucceeded", 2, 2, 2, 0);
+        FixtureFirstSuccess(FixtureFinish(run), 2);
         REQUIRE(ConfirmCalls == 2 && CreateCalls == 2, @"blocked two-lane warmup repeated Confirm per lane");
         REQUIRE([ConfirmDates[1] compare:run.dueAt] != NSOrderedAscending, @"blocked retry occurred before due");
         NativeReply stale = ConfirmCallbacks[0];
@@ -1634,51 +1910,54 @@ static void FixtureConcurrentCases(void) {
             FixtureStart(run);
             REQUIRE(FixturePump(0.25, ^BOOL { return CreateCalls == 2; }), @"mixed lanes did not dispatch");
             FixturePump(0.012, nil);
-            REQUIRE(run.terminals.count == 0, @"first business result prematurely settled both lanes");
-            FixtureAggregate(FixtureFinish(run), @"apiSucceeded", 2, 1, 2, 0);
+            if (failureFirst.boolValue)
+                REQUIRE(run.terminals.count == 0, @"a retryable failure ended the wave while its peer was pending");
+            FixtureFirstSuccess(FixtureFinish(run), 2);
+            FixturePump(0.08, nil);
             REQUIRE(CreateCalls == 2 && run.terminals.count == 1, @"mixed results retried or duplicated terminal");
         });
     }
-    FixtureCase(@"service two business failures settle failed without retries", ^{
+    FixtureCase(@"service retry off: two failures settle failed without retries", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
         FixtureDefaultScript(request);
         CreateSteps = @[FixtureFailedCreate(), FixtureFailedCreate()];
         WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
+        FixtureConfigureRetry(run, NO, 60);
         FixtureConfigureLanes(run, 2);
         FixtureStart(run);
         FixtureAggregate(FixtureFinish(run), @"failed", 2, 0, 2, 0);
         REQUIRE(CreateCalls == 2 && run.terminals.count == 1, @"all failures dispatched replacement lanes");
     });
-    FixtureCase(@"service all-settled transport unknown dominates another API success", ^{
+    FixtureCase(@"service two lanes: transport errors retry as a new two-lane wave", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
         FixtureDefaultScript(request);
-        WDGFixtureTransportError *error = [WDGFixtureTransportError new];
-        error.originError = [NSError errorWithDomain:NSURLErrorDomain code:-1001 userInfo:nil];
-        error.code = 8;
-        WDGFixtureStep *unknown = FixtureFailedCreate();
-        unknown.error = error;
-        unknown.delay = 0.045;
-        CreateSteps = @[[WDGFixtureStep success:@{@"order_id": @"fixture-known"}], unknown];
+        WDGFixtureStep *slow = FixtureTransportFailure();
+        slow.delay = 0.03;
+        CreateSteps = @[FixtureTransportFailure(), slow,
+                        [WDGFixtureStep success:@{@"order_id": @"fixture-wave-2"}], FixtureHangingCreate()];
         WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
         FixtureConfigureLanes(run, 2);
+        ExpectedCreateLanes = 4; // two waves of two lanes (set after lanes, which resets it)
         FixtureStart(run);
-        FixtureAggregate(FixtureFinish(run), @"unknown", 2, 1, 2, 0);
-        REQUIRE(CreateCalls == 2 && run.terminals.count == 1 && NativeCreatesInFlight == 0,
-                @"all-settled unknown retried or claimed aggregate success");
+        NSDictionary *terminal = FixtureFinish(run);
+        FixtureFirstSuccess(terminal, 2);
+        REQUIRE(CreateCalls == 4 && [terminal[@"attempt"] unsignedIntegerValue] == 2,
+                @"second wave was not sent after both transport failures settled");
+        REQUIRE([CreateDates[2] timeIntervalSinceDate:CreateDates[1]] >= 0.03, @"next wave did not wait for the slow lane");
     });
     FixtureCase(@"service one hanging lane expires unknown pending=1, late success updates once", ^{
         VDTradeConfirmOrderRequestDO *request = FixtureRequest();
         FixtureDefaultScript(request);
-        CreateSteps = @[[WDGFixtureStep success:@{@"order_id": @"fixture-first"}], FixtureHangingCreate()];
+        CreateSteps = @[FixtureServerFailure(2001, @"当前人数过多"), FixtureHangingCreate()];
         WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
         FixtureConfigureLanes(run, 2);
         FixtureStart(run);
         REQUIRE(FixturePump(0.25, ^BOOL { return CreateCalls == 2; }), @"hanging lanes did not dispatch");
         FixturePump(0.018, nil);
-        REQUIRE(run.terminals.count == 0 && NativeCreatesInFlight == 1, @"settled before hanging lane timeout");
+        REQUIRE(run.terminals.count == 0 && NativeCreatesInFlight == 1, @"settled before the hanging lane timed out");
         REQUIRE(![run.service cancelBeforeCreate], @"pending Create was reported as revoked");
         [run.service expireUnresolvedTask:run.taskID];
-        FixtureAggregate(FixtureFinish(run), @"unknown", 2, 1, 1, 1);
+        FixtureAggregate(FixtureFinish(run), @"unknown", 2, 0, 1, 1);
         [run.service expireUnresolvedTask:run.taskID];
         FixturePump(0.012, nil);
         REQUIRE(run.terminals.count == 1, @"repeat expiry duplicated unknown receipt");
@@ -1686,7 +1965,7 @@ static void FixtureConcurrentCases(void) {
         late(YES, @{@"order_id": @"fixture-late"}, nil);
         late(YES, @{@"order_id": @"fixture-late"}, nil);
         REQUIRE(FixturePump(0.20, ^BOOL { return run.terminals.count == 2; }), @"late result did not update aggregate");
-        FixtureAggregate(run.terminals.lastObject, @"apiSucceeded", 2, 2, 2, 0);
+        FixtureAggregate(run.terminals.lastObject, @"apiSucceeded", 2, 1, 2, 0);
         NativeReply old = CreateCallbacks[0];
         old(YES, @{@"order_id": @"fixture-first-duplicate"}, nil);
         late(NO, nil, [NSError errorWithDomain:@"Fixture" code:8 userInfo:nil]);
@@ -1706,11 +1985,12 @@ static void FixtureConcurrentCases(void) {
         FixtureConfigureLanes(run, 2);
         FixtureStart(run);
         REQUIRE(FixturePump(0.25, ^BOOL { return CreateCalls == 2; }), @"duplicate test did not dispatch both lanes");
-        FixturePump(0.018, nil);
-        REQUIRE(run.terminals.count == 0, @"duplicate lane 0 callbacks falsely completed lane 1");
+        NSDictionary *terminal = FixtureFinish(run);
+        FixtureFirstSuccess(terminal, 2);
+        REQUIRE([terminal[@"pendingRequests"] unsignedIntegerValue] == 1,
+                @"duplicate lane 0 callbacks falsely completed lane 1");
         NativeReply lane1 = CreateCallbacks[1];
         lane1(NO, nil, [NSError errorWithDomain:@"FixtureBusiness" code:3 userInfo:nil]);
-        FixtureAggregate(FixtureFinish(run), @"apiSucceeded", 2, 1, 2, 0);
         NativeReply lane0 = CreateCallbacks[0];
         lane0(YES, @{@"order_id": @"fixture-duplicate"}, nil);
         FixturePump(0.018, nil);
@@ -1760,7 +2040,7 @@ static void FixtureConcurrentCases(void) {
         REQUIRE(cb.isAgreementChecked == original.isAgreementChecked && [request.yy_modelToJSONObject isEqual:originalJSON],
                 @"lane 0 confirmation/payment mutation leaked to original");
         for (NativeReply reply in CreateCallbacks) reply(YES, @{@"order_id": @"fixture-isolated"}, nil);
-        FixtureAggregate(FixtureFinish(run), @"apiSucceeded", 2, 2, 2, 0);
+        FixtureFirstSuccess(FixtureFinish(run), 2);
         REQUIRE(run.terminals.count == 1, @"first-Create cancellation hook produced a cancelled terminal");
     });
     FixtureCase(@"fake model converters round-trip typeditems and readonly item_json", ^{
@@ -1799,15 +2079,15 @@ static void FixtureConcurrentCases(void) {
                 json[@"isAgreementChecked"] = @NO;
             }
             if ([gate isEqual:@"blocked"]) json[@"cannot_submit"] = @YES;
-            FixtureScript([gate isEqual:@"blocked"]
-                ? @[[WDGFixtureStep success:json], [WDGFixtureStep success:json]]
-                : @[[WDGFixtureStep success:json]]);
-            WDGFixtureRun *run = FixturePrepare(request, @3, 0.08);
+            FixtureScript(@[[WDGFixtureStep success:json]]);
+            ConfirmRepeatLast = [gate isEqual:@"blocked"]; // cannot_submit keeps re-confirming
+            WDGFixtureRun *run = FixturePrepare(request, @3, 0.06);
+            FixtureConfigureRetry(run, YES, 0.10);
             FixtureConfigureLanes(run, 2);
             FixtureStart(run);
             FixtureAggregate(FixtureFinish(run), @"failed", 2, 0, 0, 0);
-            REQUIRE(CreateCalls == 0 && ConfirmCalls == ([gate isEqual:@"blocked"] ? 2 : 1),
-                    @"gate failure reached Create or multiplied Confirm by lanes");
+            REQUIRE(CreateCalls == 0 && ([gate isEqual:@"blocked"] ? ConfirmCalls >= 2 : ConfirmCalls == 1),
+                    @"gate failure reached Create, or a hard gate was re-confirmed");
         });
     }
 }

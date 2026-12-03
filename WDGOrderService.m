@@ -4,13 +4,15 @@
 #import <objc/message.h>
 #import <string.h>
 #import <math.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <time.h>
+#import <stdlib.h>
 
 // Microstore buyer 7.9.62: Confirm and Create both use the verified native
 // callback void (^)(BOOL, id payload, WDNErrorDO *). No Controller or payment
 // URL is invoked here. The real transport/signature remains the App's Service.
 static NSUInteger gCreateCalls, gConfirmCalls, gReplies;
 static uint64_t gGeneration;
-static BOOL (^gExecutionAllowed)(void);
 static NSString * const gCreateSelector = @"createOrderRequestDO:confirmOrderDO:result:";
 static NSString * const gConfirmSelector = @"confirmOrderWithRequestDO:result:";
 
@@ -67,7 +69,9 @@ static NSArray *WGSArray(id object,NSString *name) {
     id value=WGSGet(object,name);
     return [value isKindOfClass:NSArray.class] && [value count]<=200?value:nil;
 }
-static BOOL WGSAllowed(void) { return !gExecutionAllowed || gExecutionAllowed(); }
+// Sleep-inclusive monotonic seconds (Darwin CLOCK_MONOTONIC keeps counting
+// while the device sleeps, unlike NSProcessInfo.systemUptime).
+static double WGSMonotonic(void) { return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC)/1e9; }
 static NSData *WGSMemorySnapshot(id model) {
     // This complete parameter fingerprint stays in memory. It is never a log,
     // an export or a reconstructed raw HTTP request.
@@ -198,9 +202,101 @@ static id WGSCloneConfirmation(id model) {
     id json=WGSGet(model,@"yy_modelToJSONObject");
     return [json isKindOfClass:NSDictionary.class]?WGSConvertConfirmation(json):nil;
 }
+// ---------------------------------------------------------------------------
+// Native error reading. WDNErrorDO is read defensively: every getter is
+// type-checked before it is called, NSError is read through its own API.
+static NSNumber *WGSInteger(id object,NSString *name) {
+    if (!object) return nil;
+    SEL sel=NSSelectorFromString(name);
+    Method m=class_getInstanceMethod(object_getClass(object),sel);
+    if (!m || method_getNumberOfArguments(m)!=2) return nil;
+    char buf[256]={0};method_getReturnType(m,buf,sizeof(buf));
+    const char *t=WGSType(buf);
+    @try {
+        if (t[0] && !t[1]) {
+            if (t[0]=='q') return @(((long long(*)(id,SEL))objc_msgSend)(object,sel));
+            if (t[0]=='Q') return @(((unsigned long long(*)(id,SEL))objc_msgSend)(object,sel));
+            if (t[0]=='l') return @(((long(*)(id,SEL))objc_msgSend)(object,sel));
+            if (t[0]=='L') return @(((unsigned long(*)(id,SEL))objc_msgSend)(object,sel));
+            if (t[0]=='i') return @(((int(*)(id,SEL))objc_msgSend)(object,sel));
+            if (t[0]=='I') return @(((unsigned int(*)(id,SEL))objc_msgSend)(object,sel));
+        }
+        if (WGSObject(t)) {
+            id v=((id(*)(id,SEL))objc_msgSend)(object,sel);
+            if ([v isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)v)!=CFBooleanGetTypeID()) return v;
+            if ([v isKindOfClass:NSString.class] && [(NSString *)v length] && [(NSString *)v length]<=20) {
+                long long parsed=0;NSScanner *scanner=[NSScanner scannerWithString:v];
+                if ([scanner scanLongLong:&parsed] && scanner.isAtEnd) return @(parsed);
+            }
+        }
+    } @catch (__unused NSException *e) { }
+    return nil;
+}
+static NSString *WGSClip(NSString *text) {
+    if (![text isKindOfClass:NSString.class]) return nil;
+    NSString *trimmed=[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *flat=[[trimmed componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+    return flat.length>80?[[flat substringToIndex:80] stringByAppendingString:@"…"]:flat;
+}
+// Returns code / msg / transport / text. Never throws.
+static NSDictionary *WGSReadError(id error) {
+    NSMutableDictionary *info=[NSMutableDictionary dictionary];
+    NSNumber *code=nil;NSString *msg=nil;BOOL transport=NO;
+    @try {
+        if ([error isKindOfClass:NSError.class]) {
+            NSError *e=error;code=@(e.code);msg=WGSClip(e.localizedDescription);
+            transport=[e.domain isEqual:NSURLErrorDomain];
+        } else if (error) {
+            for (NSString *name in @[@"code",@"errorCode",@"errCode"]) {code=WGSInteger(error,name);if(code)break;}
+            for (NSString *name in @[@"msg",@"message",@"errorMsg",@"errMsg"]) {msg=WGSClip(WGSString(error,name));if(msg.length)break;}
+            id origin=WGSGet(error,@"originError");
+            if ([origin isKindOfClass:NSError.class]) {
+                NSError *o=origin;transport=YES;
+                info[@"originDomain"]=o.domain?:@"";info[@"originCode"]=@(o.code);
+                if (!msg.length) msg=WGSClip(o.localizedDescription);
+                if (!code) code=@(o.code);
+            }
+        }
+    } @catch (__unused NSException *e) { }
+    if (code) info[@"code"]=code;
+    if (msg.length) info[@"msg"]=msg;
+    info[@"transport"]=@(transport);
+    NSString *text=msg.length?msg:(transport?@"网络请求失败":@"接口返回失败");
+    if (code) text=[NSString stringWithFormat:@"%@（%@）",text,code];
+    info[@"text"]=text;
+    return [info copy];
+}
+static BOOL WGSMatches(NSString *text,NSString *pattern) {
+    if (!text.length) return NO;
+    NSRegularExpression *re=[NSRegularExpression regularExpressionWithPattern:pattern options:0 error:NULL];
+    return re && [re firstMatchInString:text options:0 range:NSMakeRange(0,text.length)]!=nil;
+}
+// A message that proves retrying is pointless or unsafe. Everything else
+// (busy, 人多, 繁忙, 稍后, 系统异常, transport errors, timeouts) retries.
+static NSString * const WGSTerminalPattern=@"售罄|库存不足|已抢光|抢光|已下架|不存在|限购|超过购买|已购买|已达上限|收货地址|实名|风控|验证|协议";
+static NSString * const WGSRefreshPattern=@"刷新|变化|重新确认|已变更|变动";
+BOOL WDGOrderErrorIsTerminal(NSString *message) { return WGSMatches(message,WGSTerminalPattern); }
+WDGRetryTiming WDGDefaultRetryTiming(void) {
+    WDGRetryTiming t;
+    t.createInterval=0.30;t.jitter=0.06;t.confirmInterval=0.30;t.preheatConfirmInterval=0.50;
+    t.waveTimeout=8.0;t.confirmTimeout=3.0;t.maxCreateCalls=200;t.refreshEvery=5;
+    return t;
+}
+
+typedef NS_ENUM(NSInteger, WGSStage) {
+    WGSStageIdle=0,
+    WGSStagePreheat,     // before due, no usable confirmation yet
+    WGSStageReady,       // valid confirmation, waiting for due
+    WGSStageNeedConfirm, // after due, (re)confirming before the next wave
+    WGSStageWave,        // a CreateOrder wave is in flight
+    WGSStageCooldown,    // waiting the retry interval before the next wave
+    WGSStageDone
+};
+
 @interface WDGServiceLane : NSObject
 @property(nonatomic,strong) id request;
 @property(nonatomic,strong) id confirmation;
+@property(nonatomic) NSUInteger wave;
 @property(nonatomic) BOOL settled;
 @property(nonatomic) BOOL success;
 @property(nonatomic,copy) NSString *outcome;
@@ -215,53 +311,76 @@ static id WGSCloneConfirmation(id model) {
 @property(nonatomic,copy) NSString *sampleKey;
 @property(nonatomic,strong,nullable) NSNumber *payType;
 @property(nonatomic,copy) NSString *taskID;
-@property(nonatomic) NSTimeInterval preparedUptime;
+@property(nonatomic) NSTimeInterval preparedMonotonic;
 @property(nonatomic) BOOL preheatMode;
 @property(nonatomic,strong) NSDate *dueAt;
 @property(nonatomic,strong) NSDecimalNumber *maximumTotal;
-@property(nonatomic,strong) NSTimer *dueTimer;
-@property(nonatomic,strong) NSTimer *timeoutTimer;
 @property(nonatomic,copy) WDGOrderReply reply;
 @property(nonatomic) BOOL active;
 @property(nonatomic) BOOL finished;
+@property(nonatomic,copy) NSString *terminalState;
 @property(nonatomic) BOOL createStarted;
-@property(nonatomic) BOOL waitingForOpening;
-@property(nonatomic) BOOL confirming;
-@property(nonatomic) NSUInteger confirmAttempts;
-@property(nonatomic) NSUInteger savedPayType;
-@property(nonatomic) BOOL payTypeBound;
+@property(nonatomic) BOOL successSeen;
 @property(nonatomic) NSUInteger concurrentLanes;
-@property(nonatomic,strong) NSMutableArray<WDGServiceLane *> *lanes;
 @property(nonatomic) BOOL retryEnabled;
-@property(nonatomic) NSUInteger maxAttempts;
-@property(nonatomic) NSUInteger attemptIndex;
-@property(nonatomic) NSTimeInterval retryDelay;
-@property(nonatomic,strong) NSTimer *retryTimer;
-@property(nonatomic) BOOL aggregateTimedOut;
-- (void)beginConfirm;
-- (void)beginCreate;
-- (void)scheduleDue;
+@property(nonatomic) NSTimeInterval retryWindow;
+@property(nonatomic) WDGRetryTiming timing;
+@property(nonatomic) WGSStage stage;
+@property(nonatomic,strong) NSTimer *stageTimer;
+@property(nonatomic,strong) NSTimer *confirmTimer;
+@property(nonatomic,strong) NSTimer *waveTimer;
+@property(nonatomic) NSUInteger confirmSeq;
+@property(nonatomic) NSUInteger confirmHandledSeq;
+@property(nonatomic) BOOL confirmInFlight;
+@property(nonatomic) NSUInteger confirmAttempts;
+@property(nonatomic,strong) NSMutableArray<WDGServiceLane *> *lanes;
+@property(nonatomic) NSUInteger currentWave;
+@property(nonatomic) NSUInteger createCalls;
+@property(nonatomic) NSUInteger failures;
+@property(nonatomic) NSUInteger consecutiveFailures;
+@property(nonatomic) BOOL needRefresh;
+@property(nonatomic,copy) NSString *lastErrorText;
+@property(nonatomic,strong) NSNumber *lastErrorCode;
 - (NSString *)validateConfirmedModel:(id)model;
+- (void)sendConfirm;
+- (void)fireWave;
 @end
 @implementation WDGOrderService {
     WDGServiceState _state;
     uint64_t _generation;
 }
 - (instancetype)init {
-    if ((self=[super init])) {_concurrentLanes=1;_maxAttempts=1;_retryDelay=0.35;}
+    if ((self=[super init])) {
+        _concurrentLanes=1;_retryEnabled=YES;_retryWindow=60;_timing=WDGDefaultRetryTiming();
+        _lanes=[NSMutableArray array];
+    }
     return self;
 }
-- (BOOL)configureRetryEnabled:(BOOL)enabled attempts:(NSUInteger)attempts error:(NSError **)error {
-    if (self.active || self.finished || self.taskID.length) {if(error)*error=WGSError(17,@"任务已开始，不能再改重发设置");return NO;}
-    if (attempts<1 || attempts>5) {if(error)*error=WGSError(18,@"重发次数只支持 1 至 5 次");return NO;}
-    self.retryEnabled=enabled;self.maxAttempts=enabled?attempts:1;self.attemptIndex=0;return YES;
+- (BOOL)configureRetryEnabled:(BOOL)enabled window:(NSTimeInterval)window error:(NSError **)error {
+    if (self.active || self.finished || self.taskID.length) {if(error)*error=WGSError(17,@"任务已开始，不能再改重试设置");return NO;}
+    if (!isfinite(window) || window<=0 || window>600) {if(error)*error=WGSError(18,@"重试时长只支持 600 秒以内");return NO;}
+    self.retryEnabled=enabled;self.retryWindow=window;return YES;
+}
+- (BOOL)configureTiming:(WDGRetryTiming)t error:(NSError **)error {
+    if (self.active || self.finished || self.taskID.length) {if(error)*error=WGSError(19,@"任务已开始，不能再改重试节奏");return NO;}
+    BOOL ok=isfinite(t.createInterval)&&t.createInterval>=0.005&&t.createInterval<=10&&
+        isfinite(t.jitter)&&t.jitter>=0&&t.jitter<=2&&
+        isfinite(t.confirmInterval)&&t.confirmInterval>=0.005&&t.confirmInterval<=10&&
+        isfinite(t.preheatConfirmInterval)&&t.preheatConfirmInterval>=0.005&&t.preheatConfirmInterval<=10&&
+        isfinite(t.waveTimeout)&&t.waveTimeout>=0.01&&t.waveTimeout<=60&&
+        isfinite(t.confirmTimeout)&&t.confirmTimeout>=0.01&&t.confirmTimeout<=60&&
+        t.maxCreateCalls>=1&&t.maxCreateCalls<=200&&t.refreshEvery>=1;
+    if (!ok) {if(error)*error=WGSError(20,@"重试节奏参数超出范围");return NO;}
+    self.timing=t;return YES;
 }
 - (BOOL)configureConcurrentLanes:(NSUInteger)lanes error:(NSError **)error {
     if (self.active || self.finished || self.taskID.length) {if(error)*error=WGSError(12,@"任务已开始，不能再改并发路数");return NO;}
     if (lanes!=1 && lanes!=2 && lanes!=4) {if(error)*error=WGSError(13,@"并发只支持 1/2/4 路");return NO;}
     self.concurrentLanes=lanes;return YES;
 }
-+ (void)setExecutionAllowedCheck:(BOOL (^)(void))check { gExecutionAllowed=[check copy]; }
+// Kept for source compatibility. Execution no longer depends on the App being
+// in the foreground, so the check is accepted and never consulted.
++ (void)setExecutionAllowedCheck:(BOOL (^)(void))check { (void)check; }
 + (BOOL)runtimeReady:(NSString **)reason { return WGSServiceABI(gCreateSelector,5,reason); }
 + (BOOL)preheatReady:(NSString **)reason { return WGSServiceABI(gConfirmSelector,4,reason); }
 + (instancetype)preparePreheatRequest:(id)request sampleKey:(NSString *)key payType:(NSNumber *)type error:(NSError **)error {
@@ -283,7 +402,7 @@ static id WGSCloneConfirmation(id model) {
     NSData *baseline=WGSMemorySnapshot(request);
     if (!baseline) {if(error)*error=WGSError(5,@"请求参数内存快照失败");return nil;}
     WDGOrderService *s=[self new];s.requestModel=request;s.requestBaseline=baseline;
-    s.sampleKey=key;s.payType=type;s.preheatMode=YES;s.preparedUptime=NSProcessInfo.processInfo.systemUptime;
+    s.sampleKey=key;s.payType=type;s.preheatMode=YES;s.preparedMonotonic=WGSMonotonic();
     s->_generation=++gGeneration;WDGServicePrepare(&s->_state,s->_generation);return s;
 }
 + (instancetype)prepareRequest:(id)request confirmation:(id)confirmation sampleKey:(NSString *)key payType:(NSNumber *)type error:(NSError **)error {
@@ -293,7 +412,8 @@ static id WGSCloneConfirmation(id model) {
     if (!cls || ![confirmation isKindOfClass:cls] || !type) {if(error)*error=WGSError(6,@"确认模型或支付参数不完整");return nil;}
     NSData *baseline=WGSMemorySnapshot(confirmation);
     if (!baseline) {if(error)*error=WGSError(7,@"确认模型内存快照失败");return nil;}
-    s.preheatMode=NO;s.confirmationModel=confirmation;s.confirmationBaseline=baseline;return s;
+    // Page-bound submissions keep the tested single CreateOrder: no retry.
+    s.preheatMode=NO;s.retryEnabled=NO;s.confirmationModel=confirmation;s.confirmationBaseline=baseline;return s;
 }
 - (BOOL)configureCartDueAt:(NSDate *)due maximumTotal:(NSDecimalNumber *)maximum error:(NSError **)error {
     NSTimeInterval delay=[due isKindOfClass:NSDate.class]?due.timeIntervalSinceNow:-1;
@@ -301,6 +421,22 @@ static id WGSCloneConfirmation(id model) {
         if(error)*error=WGSError(8,@"请设置未来十二小时内的时间与明确最高实付金额");return NO;
     }
     self.dueAt=due;self.maximumTotal=maximum;return YES;
+}
+- (BOOL)updateDueAt:(NSDate *)due {
+    if (!self.preheatMode || self.finished || self.createStarted || ![due isKindOfClass:NSDate.class] || !isfinite(due.timeIntervalSince1970)) return NO;
+    self.dueAt=due;
+    // Re-arm only a pending due timer; an in-flight Confirm decides by itself.
+    if (self.active && (self.stage==WGSStageReady || (self.stage==WGSStagePreheat && !self.confirmInFlight && self.stageTimer))) [self scheduleDue];
+    return YES;
+}
+- (BOOL)retryActive { return self.preheatMode && self.retryEnabled; }
+- (NSTimeInterval)windowEnd {
+    // Retry off still allows the one CreateOrder (and its confirmations) for a
+    // short grace after due, e.g. when the device woke a little late.
+    return self.dueAt.timeIntervalSince1970+([self retryActive]?self.retryWindow:5.0);
+}
+- (NSUInteger)pendingCount {
+    NSUInteger n=0;for (WDGServiceLane *lane in self.lanes) if(!lane.settled)++n;return n;
 }
 - (void)fillAggregateCounters:(NSMutableDictionary *)receipt {
     NSUInteger pending=0,successes=0,unknowns=0,total=self.lanes.count;
@@ -311,105 +447,209 @@ static id WGSCloneConfirmation(id model) {
     }
     if (!receipt[@"apiSucceeded"]) receipt[@"apiSucceeded"]=@NO;
     if (!receipt[@"paymentInvoked"]) receipt[@"paymentInvoked"]=@NO;
-    receipt[@"concurrentLanes"]=@(total?total:self.concurrentLanes);
+    receipt[@"concurrentLanes"]=@(self.concurrentLanes);
     receipt[@"successCallbacks"]=@(successes);
     receipt[@"completedRequests"]=@(total-pending);
     receipt[@"pendingRequests"]=@(pending);
     receipt[@"unknownRequests"]=@(unknowns);
+    receipt[@"attempt"]=@(self.currentWave);
+    receipt[@"createCalls"]=@(self.createCalls);
+    receipt[@"confirmCalls"]=@(self.confirmAttempts);
+    receipt[@"retryEnabled"]=@([self retryActive]);
+    if (self.preheatMode && self.dueAt) receipt[@"retryWindowEndsAt"]=@([self windowEnd]);
+    if (self.lastErrorText.length) receipt[@"lastError"]=self.lastErrorText;
+    if (self.lastErrorCode) receipt[@"lastErrorCode"]=self.lastErrorCode;
 }
 - (void)progress:(NSString *)state message:(NSString *)message {
-    if (!self.reply) return;
+    if (!self.reply || self.finished) return;
     NSMutableDictionary *r=[@{@"terminal":@NO,@"state":state,@"message":message} mutableCopy];
     [self fillAggregateCounters:r];self.reply([r copy]);
 }
-- (void)restorePayment {
-    if (self.payTypeBound && self.requestModel) {
-        ((void(*)(id,SEL,NSUInteger))objc_msgSend)(self.requestModel,@selector(setPayButtonType:),self.savedPayType);
-        self.payTypeBound=NO;
-    }
+- (NSString *)remainingText {
+    if (!self.preheatMode || !self.dueAt) return @"";
+    NSTimeInterval left=[self windowEnd]-NSDate.date.timeIntervalSince1970;
+    return left>0?[NSString stringWithFormat:@" · 剩余 %.0f 秒",ceil(left)]:@"";
+}
+- (void)invalidateTimers {
+    [self.stageTimer invalidate];self.stageTimer=nil;
+    [self.confirmTimer invalidate];self.confirmTimer=nil;
+    [self.waveTimer invalidate];self.waveTimer=nil;
 }
 - (void)releaseModels {
-    [self restorePayment];self.requestModel=nil;self.confirmationModel=nil;
+    self.requestModel=nil;self.confirmationModel=nil;
     self.requestBaseline=nil;self.confirmationBaseline=nil;
 }
-- (void)finish:(NSDictionary *)receipt {
-    if (self.finished) return;
-    self.finished=YES;self.active=NO;self.confirming=NO;
-    [self.dueTimer invalidate];self.dueTimer=nil;[self.timeoutTimer invalidate];self.timeoutTimer=nil;
-    [self releaseModels];WDGOrderReply callback=self.reply;self.reply=nil;if(callback)callback(receipt);
+- (NSTimer *)timerAfter:(NSTimeInterval)delay selector:(SEL)selector info:(id)info {
+    NSTimer *timer=[NSTimer timerWithTimeInterval:MAX(0,delay) target:self selector:selector userInfo:info repeats:NO];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+    return timer;
 }
-- (void)stop:(NSString *)message state:(NSString *)state {
-    NSMutableDictionary *r=[@{@"terminal":@YES,@"state":state,@"apiSucceeded":@NO,@"paymentInvoked":@NO,@"message":message} mutableCopy];
+// The one terminal path. Any non-success with a request still in flight is
+// reported as unknown: that request may still create an order, and its late
+// callback stays registered to update the result.
+- (void)end:(NSString *)message state:(NSString *)state {
+    if (self.finished) return;
+    NSUInteger pending=[self pendingCount];
+    if (pending && ![state isEqual:@"apiSucceeded"]) {
+        state=@"unknown";
+        message=[message stringByAppendingFormat:@"；仍有 %lu 路请求未返回，可能已生成订单，请核对微店订单列表",(unsigned long)pending];
+    }
+    self.finished=YES;self.active=NO;self.stage=WGSStageDone;self.terminalState=state;
+    [self invalidateTimers];[self releaseModels];
+    NSMutableDictionary *r=[@{@"terminal":@YES,@"state":state,@"apiSucceeded":@([state isEqual:@"apiSucceeded"]),@"paymentInvoked":@NO,@"message":message} mutableCopy];
     [self fillAggregateCounters:r];
-    [self finish:[r copy]];
+    WDGOrderReply callback=self.reply;
+    // Unknown keeps the callback for exactly one late final update.
+    if (![state isEqual:@"unknown"]) self.reply=nil;
+    if (callback) callback([r copy]);
+}
+- (void)emitLateFinal:(NSString *)state message:(NSString *)message {
+    if (!self.finished || ![self.terminalState isEqual:@"unknown"] || !self.reply) return;
+    self.terminalState=state;
+    NSMutableDictionary *r=[@{@"terminal":@YES,@"state":state,@"apiSucceeded":@([state isEqual:@"apiSucceeded"]),@"paymentInvoked":@NO,@"message":message} mutableCopy];
+    [self fillAggregateCounters:r];
+    WDGOrderReply callback=self.reply;self.reply=nil;callback([r copy]);
 }
 - (BOOL)submitTask:(NSString *)taskID completion:(WDGOrderReply)completion error:(NSError **)error {
     NSString *reason=nil;
-    if (!NSThread.isMainThread || !taskID.length || !completion || self.taskID.length || self.finished || !WGSAllowed() || ![self.class runtimeReady:&reason]) {
+    if (!NSThread.isMainThread || !taskID.length || !completion || self.taskID.length || self.finished || ![self.class runtimeReady:&reason]) {
         if(error)*error=WGSError(9,reason?:@"任务已使用或当前执行状态不可用");return NO;
     }
     if (self.preheatMode && (!self.dueAt || !self.maximumTotal)) {if(error)*error=WGSError(10,@"购物车任务尚未确认时间与最高金额");return NO;}
-    NSTimeInterval age=NSProcessInfo.processInfo.systemUptime-self.preparedUptime;
-    if (age<0 || age>(self.preheatMode?43200:600) || ![WGSMemorySnapshot(self.requestModel) isEqual:self.requestBaseline]) {
+    NSTimeInterval age=WGSMonotonic()-self.preparedMonotonic;
+    if (!isfinite(age) || age<0 || age>(self.preheatMode?43200:600) || ![WGSMemorySnapshot(self.requestModel) isEqual:self.requestBaseline]) {
         if(error)*error=WGSError(11,@"订单参数已变化或样本过期");return NO;
     }
+    if (self.preheatMode && NSDate.date.timeIntervalSince1970>[self windowEnd]) {
+        if(error)*error=WGSError(14,@"已超过重试窗口，未创建订单");return NO;
+    }
     self.taskID=taskID;self.reply=[completion copy];self.active=YES;
-    if (self.preheatMode) [self beginConfirm];else [self beginCreate];return YES;
+    if (self.preheatMode) {self.stage=WGSStagePreheat;[self sendConfirm];}
+    else [self fireWave];
+    return YES;
 }
+
+#pragma mark - Confirm stage
+- (BOOL)duePassed { return !self.preheatMode || self.dueAt.timeIntervalSinceNow<=0; }
 - (void)scheduleDue {
     if (self.finished || !self.active) return;
-    [self.dueTimer invalidate];self.dueTimer=nil;
-    [self progress:@"waitingSale" message:self.waitingForOpening?@"当前未开放，到设定时刻再确认一次":@"确认数据已就绪，等待设定时刻直接创建订单"];
+    [self.stageTimer invalidate];self.stageTimer=nil;
     NSTimeInterval delay=self.dueAt.timeIntervalSinceNow;
     if (delay<=0) {[self dueReached:nil];return;}
-    self.dueTimer=[NSTimer timerWithTimeInterval:delay target:self selector:@selector(dueReached:) userInfo:nil repeats:NO];
-    [NSRunLoop.mainRunLoop addTimer:self.dueTimer forMode:NSRunLoopCommonModes];
+    if (self.stage==WGSStageReady) [self progress:@"waitingSale" message:@"确认数据已就绪，等待设定时刻直接创建订单"];
+    self.stageTimer=[self timerAfter:delay selector:@selector(dueReached:) info:nil];
 }
 - (void)dueReached:(NSTimer *)timer {
-    [self.dueTimer invalidate];self.dueTimer=nil;
+    if (timer && timer!=self.stageTimer) return;
+    self.stageTimer=nil;
     if (!self.active || self.finished) return;
-    if (!WGSAllowed()) {[self stop:@"微店已离开前台，任务取消" state:@"cancelled"];return;}
-    if (self.dueAt.timeIntervalSinceNow < -2) {[self stop:@"错过提交时刻超过两秒，未创建订单" state:@"failed"];return;}
-    if (self.waitingForOpening) {
-        if (self.confirmAttempts<2) [self beginConfirm];else [self stop:@"当前仍未开放，未创建订单" state:@"failed"];
-    } else [self beginCreate];
+    if (NSDate.date.timeIntervalSince1970>[self windowEnd]) {[self endWindow];return;}
+    if (self.stage==WGSStageReady && self.confirmationModel) {[self fireWave];return;}
+    self.stage=WGSStageNeedConfirm;
+    if (!self.confirmInFlight) [self sendConfirm];
 }
-- (void)beginConfirm {
-    if (!self.active || self.finished || self.confirming) return;
-    if (!WGSAllowed()) {[self stop:@"微店已离开前台，未创建订单" state:@"cancelled"];return;}
-    if (self.confirmAttempts>=2) {[self stop:@"确认次数上限已到，未创建订单" state:@"failed"];return;}
-    if (![WGSMemorySnapshot(self.requestModel) isEqual:self.requestBaseline]) {[self stop:@"采集后参数已变化，未创建订单" state:@"failed"];return;}
-    self.confirming=YES;NSUInteger attempt=++self.confirmAttempts;++gConfirmCalls;
-    [self progress:@"preheating" message:@"只请求确认数据，尚未创建订单"];
-    self.timeoutTimer=[NSTimer timerWithTimeInterval:30 target:self selector:@selector(confirmTimedOut:) userInfo:nil repeats:NO];
-    [NSRunLoop.mainRunLoop addTimer:self.timeoutTimer forMode:NSRunLoopCommonModes];
+- (void)sendConfirm {
+    if (!self.active || self.finished || self.confirmInFlight) return;
+    [self.stageTimer invalidate];self.stageTimer=nil;
+    if (![WGSMemorySnapshot(self.requestModel) isEqual:self.requestBaseline]) {[self end:@"采集后参数已变化，未继续提交" state:@"failed"];return;}
+    NSUInteger seq=++self.confirmSeq;self.confirmInFlight=YES;++self.confirmAttempts;++gConfirmCalls;
+    if (!self.createStarted) {
+        NSString *message=[self duePassed]?[NSString stringWithFormat:@"到点确认中（第 %lu 次确认）%@",(unsigned long)self.confirmAttempts,[self remainingText]]:
+            (self.confirmAttempts>1?[NSString stringWithFormat:@"重新读取确认数据（第 %lu 次），尚未创建订单",(unsigned long)self.confirmAttempts]:@"只请求确认数据，尚未创建订单");
+        [self progress:@"preheating" message:message];
+    } else [self progress:@"sending" message:[NSString stringWithFormat:@"重新确认订单数据后继续提交%@",[self remainingText]]];
+    if (self.finished) return;
+    self.confirmTimer=[self timerAfter:self.timing.confirmTimeout selector:@selector(confirmTimedOut:) info:@(seq)];
+    __weak WDGOrderService *weakSelf=self;
     void (^callback)(BOOL,id,id)=^(BOOL success,id payload,id nativeError) {
-        dispatch_async(dispatch_get_main_queue(),^{
-            if (!self.active || self.finished || !self.confirming || self.confirmAttempts!=attempt) return;
-            self.confirming=NO;[self.timeoutTimer invalidate];self.timeoutTimer=nil;
-            if (!success || nativeError) {[self stop:@"确认接口返回错误，未创建订单；本次不自动重试" state:@"failed"];return;}
-            if (![payload isKindOfClass:NSDictionary.class]) {[self stop:@"确认响应结构未知，未创建订单" state:@"failed"];return;}
-            id model=WGSConvertConfirmation(payload);
-            if (!model) {[self stop:@"确认模型转换失败，未创建订单" state:@"failed"];return;}
-            NSNumber *blocked=WGSBool(model,@"cannot_submit");
-            if (!blocked) {[self stop:@"确认数据缺少已验证的提交状态" state:@"failed"];return;}
-            if (blocked.boolValue) {
-                self.waitingForOpening=YES;self.confirmationModel=nil;
-                if (self.dueAt.timeIntervalSinceNow<=0) {[self stop:@"商品仍未开放或禁止提交，未创建订单" state:@"failed"];return;}
-                [self scheduleDue];return;
-            }
-            NSArray *requested=WGSRequestTuples(self.requestModel),*confirmed=WGSConfirmationTuples(model);
-            if (!requested.count || ![requested isEqual:confirmed]) {[self stop:@"确认的商品、规格或数量与选择不一致，未创建订单" state:@"failed"];return;}
-            NSString *validation=[self validateConfirmedModel:model];
-            if (validation) {[self stop:validation state:@"failed"];return;}
-            self.waitingForOpening=NO;self.confirmationModel=model;self.confirmationBaseline=WGSMemorySnapshot(model);
-            if (!self.confirmationBaseline) {[self stop:@"确认参数快照失败，未创建订单" state:@"failed"];return;}
-            [self scheduleDue];
-        });
+        dispatch_async(dispatch_get_main_queue(),^{[weakSelf confirmReturned:seq ok:success payload:payload error:nativeError];});
     };
     @try {
         ((void(*)(id,SEL,id,id))objc_msgSend)(NSClassFromString(@"VDTradeConfOrderService"),NSSelectorFromString(gConfirmSelector),self.requestModel,[callback copy]);
-    } @catch (__unused NSException *e) { [self stop:@"确认接口调用异常，未创建订单" state:@"failed"]; }
+    } @catch (__unused NSException *e) { self.confirmInFlight=NO;[self end:@"确认接口调用异常，未创建订单" state:@"failed"]; }
+}
+- (void)confirmTimedOut:(NSTimer *)timer {
+    if (timer!=self.confirmTimer) return;
+    self.confirmTimer=nil;
+    NSUInteger seq=[timer.userInfo unsignedIntegerValue];
+    if (!self.active || self.finished || seq!=self.confirmSeq || seq<=self.confirmHandledSeq) return;
+    self.confirmHandledSeq=seq;self.confirmInFlight=NO;
+    [self confirmFailed:[NSString stringWithFormat:@"确认接口 %.0f 秒未返回",self.timing.confirmTimeout] code:nil terminal:NO];
+}
+- (void)confirmReturned:(NSUInteger)seq ok:(BOOL)success payload:(id)payload error:(id)nativeError {
+    // Each Confirm is handled once; a duplicate or a reply after its timeout is
+    // ignored (a newer Confirm has already been sent or scheduled).
+    if (!self.active || self.finished || seq!=self.confirmSeq || seq<=self.confirmHandledSeq) return;
+    self.confirmHandledSeq=seq;self.confirmInFlight=NO;
+    [self.confirmTimer invalidate];self.confirmTimer=nil;
+    if (!success || nativeError) {
+        NSDictionary *err=WGSReadError(nativeError);
+        BOOL terminal=![err[@"transport"] boolValue] && WGSMatches(err[@"msg"],WGSTerminalPattern);
+        [self confirmFailed:[@"确认失败：" stringByAppendingString:err[@"text"]] code:err[@"code"] terminal:terminal];
+        return;
+    }
+    if (![payload isKindOfClass:NSDictionary.class]) {[self end:@"确认响应结构未知，未创建订单" state:@"failed"];return;}
+    id model=WGSConvertConfirmation(payload);
+    if (!model) {[self end:@"确认模型转换失败，未创建订单" state:@"failed"];return;}
+    NSNumber *blocked=WGSBool(model,@"cannot_submit");
+    if (!blocked) {[self end:@"确认数据缺少已验证的提交状态" state:@"failed"];return;}
+    if (blocked.boolValue) {[self confirmBlocked];return;}
+    NSArray *requested=WGSRequestTuples(self.requestModel),*confirmed=WGSConfirmationTuples(model);
+    if (!requested.count || ![requested isEqual:confirmed]) {[self end:@"确认的商品、规格或数量与选择不一致，未创建订单" state:@"failed"];return;}
+    NSString *validation=[self validateConfirmedModel:model];
+    if (validation) {[self end:validation state:@"failed"];return;}
+    NSData *baseline=WGSMemorySnapshot(model);
+    if (!baseline) {[self end:@"确认参数快照失败，未创建订单" state:@"failed"];return;}
+    self.confirmationModel=model;self.confirmationBaseline=baseline;self.needRefresh=NO;
+    if (self.stage==WGSStageWave || self.stage==WGSStageCooldown) return;
+    if (![self duePassed]) {self.stage=WGSStageReady;[self scheduleDue];return;}
+    [self fireWave];
+}
+- (void)confirmBlocked {
+    self.confirmationModel=nil;self.confirmationBaseline=nil;
+    if (![self duePassed]) {
+        self.stage=WGSStagePreheat;
+        [self progress:@"waitingSale" message:@"当前未开放，到设定时刻再确认"];
+        [self scheduleDue];return;
+    }
+    self.stage=WGSStageNeedConfirm;
+    [self scheduleConfirmRetry:@"商品尚未开放提交"];
+}
+- (void)confirmFailed:(NSString *)text code:(NSNumber *)code terminal:(BOOL)terminal {
+    self.lastErrorText=text;self.lastErrorCode=code;
+    if (terminal && [self duePassed]) {[self end:[text stringByAppendingString:@"，停止重试"] state:@"failed"];return;}
+    // A refresh that failed falls back to the confirmation already in hand.
+    if (self.createStarted && self.confirmationModel && self.stage==WGSStageNeedConfirm) {[self fireWave];return;}
+    [self scheduleConfirmRetry:text];
+}
+- (void)scheduleConfirmRetry:(NSString *)text {
+    if (!self.active || self.finished) return;
+    [self.stageTimer invalidate];self.stageTimer=nil;
+    NSTimeInterval now=NSDate.date.timeIntervalSince1970,due=self.dueAt.timeIntervalSince1970;
+    if (now<due) {
+        NSTimeInterval delay=self.timing.preheatConfirmInterval;
+        if (now+delay>=due) {
+            self.stage=WGSStagePreheat;
+            [self progress:@"preheating" message:[NSString stringWithFormat:@"%@；到点再确认",text]];
+            [self scheduleDue];return;
+        }
+        [self progress:@"preheating" message:[NSString stringWithFormat:@"%@；%.1f 秒后重试，尚未创建订单",text,delay]];
+        if (self.finished) return;
+        self.stageTimer=[self timerAfter:delay selector:@selector(confirmRetryFired:) info:nil];
+        return;
+    }
+    NSTimeInterval delay=self.timing.confirmInterval;
+    if (now+delay>[self windowEnd]) {[self endWindow];return;}
+    [self progress:self.createStarted?@"sending":@"preheating" message:[NSString stringWithFormat:@"%@；继续确认%@",text,[self remainingText]]];
+    if (self.finished) return;
+    self.stageTimer=[self timerAfter:delay selector:@selector(confirmRetryFired:) info:nil];
+}
+- (void)confirmRetryFired:(NSTimer *)timer {
+    if (timer!=self.stageTimer) return;
+    self.stageTimer=nil;
+    if (!self.active || self.finished) return;
+    if ([self duePassed]) self.stage=WGSStageNeedConfirm;
+    [self sendConfirm];
 }
 - (NSString *)validateConfirmedModel:(id)model {
     NSNumber *blocked=WGSBool(model,@"cannot_submit");if(!blocked || blocked.boolValue)return @"当前确认数据禁止提交";
@@ -438,184 +678,156 @@ static id WGSCloneConfirmation(id model) {
     if (buttons.count!=1) return @"服务端未提供唯一匹配的可用支付按钮，本次停止";
     self.payType=buttons.firstObject;return nil;
 }
-- (void)emitAggregateTerminal:(BOOL)terminal {
-    NSUInteger pending=0,successes=0,unknowns=0;
-    for (WDGServiceLane *lane in self.lanes) {
-        if(!lane.settled){++pending;continue;}
-        if(lane.success)++successes;
-        else if([lane.outcome isEqual:@"unknown"])++unknowns;
+
+#pragma mark - Create waves
+// One function sends every wave (first and retries): typed per-lane clones,
+// one wave timer, callbacks that stay registered after the wave times out.
+- (void)fireWave {
+    [self.stageTimer invalidate];self.stageTimer=nil;
+    if (!self.active || self.finished || self.successSeen) return;
+    if (self.createStarted && ![self retryActive]) {[self end:[NSString stringWithFormat:@"%@；未开启自动重试",self.lastErrorText?:@"创建未成功"] state:@"failed"];return;}
+    if (self.preheatMode && NSDate.date.timeIntervalSince1970>[self windowEnd]) {[self endWindow];return;}
+    NSUInteger laneCount=MIN(MAX(self.concurrentLanes,(NSUInteger)1),(NSUInteger)4);
+    if (self.createCalls+laneCount>self.timing.maxCreateCalls) {
+        [self end:[NSString stringWithFormat:@"已达 %lu 次创建请求安全上限，停止重试；最后错误：%@",(unsigned long)self.timing.maxCreateCalls,self.lastErrorText?:@"无"] state:@"failed"];return;
     }
-    NSMutableDictionary *r=[@{@"paymentInvoked":@NO,
-        @"concurrentLanes":@(self.lanes.count),
-        @"successCallbacks":@(successes),
-        @"completedRequests":@(self.lanes.count-pending),
-        @"pendingRequests":@(pending),
-        @"unknownRequests":@(unknowns)} mutableCopy];
-    r[@"terminal"]=@(terminal);
-    if(!terminal) {
-        r[@"state"]=@"sending";r[@"apiSucceeded"]=@NO;
-        r[@"message"]=[NSString stringWithFormat:@"已发出 %lu 路请求，%lu 路已有结果",(unsigned long)self.lanes.count,(unsigned long)(self.lanes.count-pending)];
-    } else if(pending) {
-        r[@"state"]=@"unknown";r[@"apiSucceeded"]=@NO;
-        r[@"message"]=[NSString stringWithFormat:@"仍有 %lu 路未返回，订单结果待核对；未重试",(unsigned long)pending];
-    } else if(unknowns) {
-        r[@"state"]=@"unknown";r[@"apiSucceeded"]=@NO;
-        r[@"message"]=[NSString stringWithFormat:@"有 %lu 路结果未知；请核对微店订单，未重试",(unsigned long)unknowns];
-    } else if(successes) {
-        r[@"state"]=@"apiSucceeded";r[@"apiSucceeded"]=@YES;
-        r[@"message"]=[NSString stringWithFormat:@"%lu 路创建接口返回成功；若服务端不去重可能生成多笔订单，请以微店订单列表为准",(unsigned long)successes];
-    } else {
-        r[@"state"]=@"failed";r[@"apiSucceeded"]=@NO;r[@"message"]=@"创建接口均未成功；未自动重试";
-    }
-    if(self.reply) self.reply([r copy]);
-}
-- (void)beginCreate {
-    if (!self.active || self.finished || self.createStarted) return;
-    if (!WGSAllowed()) {[self stop:@"微店已离开前台，未创建订单" state:@"cancelled"];return;}
-    if (self.preheatMode) {
-        if (self.dueAt.timeIntervalSinceNow>0) {[self scheduleDue];return;}
-        if (self.dueAt.timeIntervalSinceNow < -2) {[self stop:@"已错过提交时刻，未创建订单" state:@"failed"];return;}
-    }
+    if (!self.confirmationModel) {self.stage=WGSStageNeedConfirm;if(!self.confirmInFlight)[self sendConfirm];return;}
     if (![WGSMemorySnapshot(self.requestModel) isEqual:self.requestBaseline] || ![WGSMemorySnapshot(self.confirmationModel) isEqual:self.confirmationBaseline]) {
-        [self stop:@"确认后参数已变化，未创建订单" state:@"failed"];return;
+        [self end:@"确认后参数已变化，未继续创建订单" state:@"failed"];return;
     }
     NSString *validation=[self validateConfirmedModel:self.confirmationModel];
-    if (validation) {[self stop:validation state:@"failed"];return;}
-    if (!WDGServiceDispatch(&_state,_generation)) {[self stop:@"任务已消费，不重复创建订单" state:@"failed"];return;}
-    NSUInteger laneCount=MIN(MAX(self.concurrentLanes,1),4);
-    NSMutableArray *lanes=[NSMutableArray array];
+    if (validation) {[self end:validation state:@"failed"];return;}
+    if (!self.createStarted && !WDGServiceDispatch(&_state,_generation)) {[self end:@"任务已消费，不重复创建订单" state:@"failed"];return;}
+    NSMutableArray<WDGServiceLane *> *wave=[NSMutableArray array];
+    NSUInteger waveNumber=self.currentWave+1;
     for (NSUInteger i=0;i<laneCount;++i) {
         // Every lane owns typed copies. The native Service binds payButtonType
         // and serializes the Thor payload later, so sharing one model is unsafe.
         id request=WGSCloneRequest(self.requestModel);
         id confirmation=WGSCloneConfirmation(self.confirmationModel);
         if (!request || !confirmation || !WGSSetUnsigned(request,@"setPayButtonType:",self.payType.unsignedIntegerValue)) {
-            [self stop:@"竞速参数复制失败，未创建订单" state:@"failed"];return;
+            [self end:self.createStarted?@"重发参数复制失败，停止继续创建订单":@"参数复制失败，未创建订单" state:@"failed"];return;
         }
-        WDGServiceLane *lane=[WDGServiceLane new];lane.request=request;lane.confirmation=confirmation;
-        [lanes addObject:lane];
+        WDGServiceLane *lane=[WDGServiceLane new];lane.request=request;lane.confirmation=confirmation;lane.wave=waveNumber;
+        [wave addObject:lane];
     }
-    self.lanes=lanes;self.createStarted=YES;self.aggregateTimedOut=NO;
-    gCreateCalls+=lanes.count;
-    self.savedPayType=WGSUnsigned(self.requestModel,@"payButtonType").unsignedIntegerValue;
-    [self progress:@"sending" message:lanes.count>1?@"双路竞速已发出，可能生成重复订单":@"已发出创建请求，等待真实响应"];
-    self.timeoutTimer=[NSTimer timerWithTimeInterval:30 target:self selector:@selector(createTimedOut:) userInfo:nil repeats:NO];
-    [NSRunLoop.mainRunLoop addTimer:self.timeoutTimer forMode:NSRunLoopCommonModes];
-    for (WDGServiceLane *lane in lanes) {
+    self.createStarted=YES;self.currentWave=waveNumber;self.stage=WGSStageWave;
+    self.createCalls+=wave.count;gCreateCalls+=wave.count;
+    [self.lanes addObjectsFromArray:wave];
+    NSString *message=waveNumber==1?(wave.count>1?[NSString stringWithFormat:@"%lu 路请求已发出，可能生成重复订单",(unsigned long)wave.count]:@"已发出创建请求，等待真实响应"):
+        [NSString stringWithFormat:@"第 %lu 次提交已发出%@%@",(unsigned long)waveNumber,self.lastErrorText.length?[@"（上次：" stringByAppendingFormat:@"%@）",self.lastErrorText]:@"",[self remainingText]];
+    [self progress:@"sending" message:message];
+    if (self.finished) return;
+    self.waveTimer=[self timerAfter:self.timing.waveTimeout selector:@selector(waveTimedOut:) info:@(waveNumber)];
+    __weak WDGOrderService *weakSelf=self;
+    for (WDGServiceLane *lane in wave) {
         void (^callback)(BOOL,id,id)=^(BOOL success,id response,id nativeError) {
-            dispatch_async(dispatch_get_main_queue(),^{
-                if (lane.settled) return;
-                lane.settled=YES;lane.success=success&&!nativeError;
-                lane.outcome=lane.success?@"success":([WGSGet(nativeError,@"originError") isKindOfClass:NSError.class]?@"unknown":@"failed");
-                ++gReplies;
-                BOOL pending=NO;
-                for (WDGServiceLane *other in self.lanes) if(!other.settled) pending=YES;
-                if (pending) {[self emitAggregateTerminal:NO];return;}
-                [self settleWave];
-            });
+            dispatch_async(dispatch_get_main_queue(),^{[weakSelf lane:lane returned:success error:nativeError];});
         };
         @try {
             ((void(*)(id,SEL,id,id,id))objc_msgSend)(NSClassFromString(@"VDTradeConfOrderService"),NSSelectorFromString(gCreateSelector),lane.request,lane.confirmation,[callback copy]);
         } @catch (__unused NSException *e) {
             WDGServiceTimeout(&_state,_generation);
-            for (WDGServiceLane *other in self.lanes) other.settled=YES;
-            [self emitAggregateTerminal:YES];
-            self.finished=YES;self.active=NO;[self releaseModels];return;
+            lane.settled=YES;lane.outcome=@"unknown";
+            [self end:@"创建接口调用异常，停止重试" state:@"failed"];return;
         }
+        if (self.finished) return;
     }
 }
-- (void)settleWave {
-    if (self.finished) return;
-    BOOL anySuccess=NO,anyUnknown=NO;
-    for (WDGServiceLane *lane in self.lanes) {
-        if (lane.success) anySuccess=YES;
-        else if ([lane.outcome isEqual:@"unknown"]) anyUnknown=YES;
-    }
-    // Only a definite business rejection proves no order exists. A timeout or a
-    // transport error stays unknown and must never trigger another Create.
-    // A timed-out aggregate never retries either: its models were released
-    // at timeout, so a retry would clone nil and emit a bogus second
-    // terminal. A late real result may still resolve the aggregate once.
-    if (!self.aggregateTimedOut && !anySuccess && !anyUnknown && self.retryEnabled && self.attemptIndex+1<self.maxAttempts) {
-        self.attemptIndex++;
-        [self.timeoutTimer invalidate];self.timeoutTimer=nil;
-        [self progress:@"sending" message:[NSString stringWithFormat:@"前次明确未创建，%0.0f 毫秒后重发（第 %lu/%lu 次）",self.retryDelay*1000.0,(unsigned long)self.attemptIndex+1,(unsigned long)self.maxAttempts]];
-        self.retryTimer=[NSTimer timerWithTimeInterval:self.retryDelay target:self selector:@selector(retryFire:) userInfo:nil repeats:NO];
-        [NSRunLoop.mainRunLoop addTimer:self.retryTimer forMode:NSRunLoopCommonModes];
+- (BOOL)waveSettled:(NSUInteger)wave {
+    for (WDGServiceLane *lane in self.lanes) if(lane.wave==wave&&!lane.settled)return NO;
+    return YES;
+}
+- (void)lane:(WDGServiceLane *)lane returned:(BOOL)success error:(id)nativeError {
+    if (lane.settled) return;
+    lane.settled=YES;++gReplies;
+    BOOL ok=success&&!nativeError;lane.success=ok;
+    if (ok) {
+        lane.outcome=@"success";
+        if (self.successSeen) return;
+        self.successSeen=YES;
+        if (self.finished) {
+            [self emitLateFinal:@"apiSucceeded" message:[NSString stringWithFormat:@"迟到结果：第 %lu 次提交创建接口返回成功；共发出 %lu 次创建请求，可能有多笔订单，请以微店订单列表为准",(unsigned long)lane.wave,(unsigned long)self.createCalls]];
+            return;
+        }
+        NSUInteger pending=[self pendingCount];
+        NSMutableString *message=[NSMutableString stringWithFormat:@"第 %lu 次提交：创建接口返回成功",(unsigned long)lane.wave];
+        if (pending) [message appendFormat:@"；另有 %lu 路请求仍在途，可能产生额外订单",(unsigned long)pending];
+        if (self.createCalls>1) [message appendFormat:@"；共发出 %lu 次创建请求，请以微店订单列表为准",(unsigned long)self.createCalls];
+        [self end:message state:@"apiSucceeded"];
         return;
     }
-    [self emitAggregateTerminal:YES];
-    self.finished=YES;self.active=NO;
-    [self.timeoutTimer invalidate];self.timeoutTimer=nil;
-    [self.retryTimer invalidate];self.retryTimer=nil;
-    [self releaseModels];
+    NSDictionary *err=WGSReadError(nativeError);
+    BOOL transport=[err[@"transport"] boolValue];
+    lane.outcome=transport?@"unknown":@"failed";
+    NSString *text=[NSString stringWithFormat:@"第 %lu 次：%@",(unsigned long)lane.wave,err[@"text"]];
+    if (self.finished) {
+        if (!self.successSeen && [self.terminalState isEqual:@"unknown"] && ![self pendingCount])
+            [self emitLateFinal:@"failed" message:[NSString stringWithFormat:@"迟到结果：%@；在途请求均未成功",text]];
+        return;
+    }
+    ++self.failures;self.lastErrorText=text;self.lastErrorCode=err[@"code"];
+    if (!transport && WGSMatches(err[@"msg"],WGSTerminalPattern)) {[self end:[text stringByAppendingString:@"，停止重试"] state:@"failed"];return;}
+    if (WGSMatches(err[@"msg"],WGSRefreshPattern)) self.needRefresh=YES;
+    // A late failure from an older (timed-out) wave is recorded only.
+    if (lane.wave!=self.currentWave || self.stage!=WGSStageWave) return;
+    if ([self waveSettled:lane.wave]) [self waveFailed];
+    else [self progress:@"sending" message:[text stringByAppendingString:@"；等待同批其他请求"]];
 }
-- (void)retryFire:(NSTimer *)timer {
-    [self.retryTimer invalidate];self.retryTimer=nil;
+- (void)waveTimedOut:(NSTimer *)timer {
+    if (timer!=self.waveTimer) return;
+    self.waveTimer=nil;
+    if (!self.active || self.finished || self.stage!=WGSStageWave || [timer.userInfo unsignedIntegerValue]!=self.currentWave) return;
+    if ([self waveSettled:self.currentWave]) return;
+    // The hung requests stay registered: a late success still stops everything.
+    self.lastErrorText=[NSString stringWithFormat:@"第 %lu 次：%.0f 秒未返回",(unsigned long)self.currentWave,self.timing.waveTimeout];self.lastErrorCode=nil;
+    [self waveFailed];
+}
+- (void)waveFailed {
+    [self.waveTimer invalidate];self.waveTimer=nil;
+    ++self.consecutiveFailures;
+    if (![self retryActive]) {[self end:[NSString stringWithFormat:@"%@；未开启自动重试",self.lastErrorText?:@"创建未成功"] state:@"failed"];return;}
+    if (self.timing.refreshEvery && self.consecutiveFailures%self.timing.refreshEvery==0) self.needRefresh=YES;
+    NSTimeInterval delay=self.timing.createInterval+(self.timing.jitter>0?self.timing.jitter*(double)arc4random_uniform(1001)/1000.0:0);
+    if (NSDate.date.timeIntervalSince1970+delay>[self windowEnd]) {[self endWindow];return;}
+    self.stage=WGSStageCooldown;
+    [self progress:@"sending" message:[NSString stringWithFormat:@"%@；%.1f 秒后重试%@",self.lastErrorText?:@"未成功",delay,[self remainingText]]];
+    if (self.finished) return;
+    self.stageTimer=[self timerAfter:delay selector:@selector(cooldownDone:) info:nil];
+}
+- (void)cooldownDone:(NSTimer *)timer {
+    if (timer!=self.stageTimer) return;
+    self.stageTimer=nil;
     if (!self.active || self.finished) return;
-    NSUInteger laneCount=MIN(MAX(self.concurrentLanes,1),4);
-    NSMutableArray *lanes=[NSMutableArray array];
-    for (NSUInteger i=0;i<laneCount;++i) {
-        id request=WGSCloneRequest(self.requestModel);
-        id confirmation=WGSCloneConfirmation(self.confirmationModel);
-        if (!request || !confirmation || !WGSSetUnsigned(request,@"setPayButtonType:",self.payType.unsignedIntegerValue)) {
-            [self stop:@"重发参数复制失败，未继续创建订单" state:@"failed"];return;
-        }
-        WDGServiceLane *lane=[WDGServiceLane new];lane.request=request;lane.confirmation=confirmation;
-        [lanes addObject:lane];
-    }
-    self.lanes=lanes;self.aggregateTimedOut=NO;gCreateCalls+=lanes.count;
-    [self progress:@"sending" message:[NSString stringWithFormat:@"第 %lu 次重发 · %lu 路",(unsigned long)self.attemptIndex+1,(unsigned long)lanes.count]];
-    self.timeoutTimer=[NSTimer timerWithTimeInterval:30 target:self selector:@selector(createTimedOut:) userInfo:nil repeats:NO];
-    [NSRunLoop.mainRunLoop addTimer:self.timeoutTimer forMode:NSRunLoopCommonModes];
-    for (WDGServiceLane *lane in lanes) {
-        void (^callback)(BOOL,id,id)=^(BOOL success,id response,id nativeError) {
-            dispatch_async(dispatch_get_main_queue(),^{
-                if (lane.settled || self.finished) return;
-                lane.settled=YES;lane.success=success&&!nativeError;
-                lane.outcome=lane.success?@"success":([WGSGet(nativeError,@"originError") isKindOfClass:NSError.class]?@"unknown":@"failed");
-                ++gReplies;
-                BOOL pending=NO;
-                for (WDGServiceLane *other in self.lanes) if(!other.settled) pending=YES;
-                if (pending) {[self emitAggregateTerminal:NO];return;}
-                [self settleWave];
-            });
-        };
-        @try {
-            ((void(*)(id,SEL,id,id,id))objc_msgSend)(NSClassFromString(@"VDTradeConfOrderService"),NSSelectorFromString(gCreateSelector),lane.request,lane.confirmation,[callback copy]);
-        } @catch (__unused NSException *e) {
-            WDGServiceTimeout(&_state,_generation);
-            for (WDGServiceLane *other in self.lanes) {other.settled=YES;other.outcome=@"unknown";}
-            [self settleWave];return;
-        }
-    }
+    if (self.needRefresh && !self.confirmInFlight) {self.stage=WGSStageNeedConfirm;[self sendConfirm];return;}
+    [self fireWave];
 }
-- (void)confirmTimedOut:(NSTimer *)timer {
-    if (!self.createStarted && !self.finished) { self.confirming=NO;[self stop:@"确认接口超时，未创建订单；迟到确认不会继续提交" state:@"failed"]; }
-}
-- (void)createTimedOut:(NSTimer *)timer {
-    if (!self.createStarted || self.finished || self.aggregateTimedOut) return;
-    BOOL pending=NO;
-    for (WDGServiceLane *lane in self.lanes) if(!lane.settled) pending=YES;
-    if(!pending) return;
-    self.aggregateTimedOut=YES;WDGServiceTimeout(&_state,_generation);
-    [self.timeoutTimer invalidate];self.timeoutTimer=nil;
-    [self.retryTimer invalidate];self.retryTimer=nil;
-    [self releaseModels];
-    [self emitAggregateTerminal:YES];
-    // In-flight native callbacks stay registered; one late real result may
-    // update the aggregate to a second, final receipt (unknown -> success),
-    // but the aggregate can never retry: the models are released, so a
-    // retry would clone nil and emit a bogus second terminal. See
-    // settleWave, which refuses to resend once aggregateTimedOut is set.
+- (void)endWindow {
+    NSString *window=[self retryActive]?[NSString stringWithFormat:@"%.0f 秒",self.retryWindow]:@"到点宽限";
+    if (!self.createStarted) {
+        [self end:[NSString stringWithFormat:@"重试窗口（%@）结束：未拿到可提交的确认数据，未创建订单；最后：%@",window,self.lastErrorText?:@"无"] state:@"failed"];return;
+    }
+    [self end:[NSString stringWithFormat:@"重试窗口（%@）结束：共提交 %lu 次（%lu 个请求）未成功；最后：%@",window,(unsigned long)self.currentWave,(unsigned long)self.createCalls,self.lastErrorText?:@"无"] state:@"failed"];
 }
 - (BOOL)cancelBeforeCreate {
     if (self.createStarted) return NO;
-    WDGServiceCancelBeforeDispatch(&_state);[self stop:@"用户或系统取消，未创建订单" state:@"cancelled"];return YES;
+    WDGServiceCancelBeforeDispatch(&_state);[self end:@"用户或系统取消，未创建订单" state:@"cancelled"];return YES;
+}
+- (void)stopRetrying:(NSString *)reason {
+    if (self.finished) return;
+    if (!self.createStarted) {[self cancelBeforeCreate];return;}
+    [self end:[NSString stringWithFormat:@"%@；已停止重试（共提交 %lu 次）",reason.length?reason:@"已取消",(unsigned long)self.currentWave] state:@"cancelled"];
 }
 - (void)expireUnresolvedTask:(NSString *)taskID {
-    if (![self.taskID isEqual:taskID]) return;
-    if (self.createStarted) [self createTimedOut:nil];else [self confirmTimedOut:nil];
+    if (![self.taskID isEqual:taskID] || self.finished) return;
+    if (self.createStarted) {
+        WDGServiceTimeout(&_state,_generation);
+        [self end:[NSString stringWithFormat:@"等待创建结果超时（共提交 %lu 次）",(unsigned long)self.currentWave] state:@"failed"];
+    } else [self end:@"确认数据等待超时，未创建订单" state:@"failed"];
+}
+- (NSDictionary *)retryStatus {
+    NSMutableDictionary *r=[NSMutableDictionary dictionary];[self fillAggregateCounters:r];
+    return [r copy];
 }
 + (NSDictionary *)diagnostics {
     return @{@"transport":@"native Service / Thor POST",@"route":@"vbuy/CreateOrder/1.0",@"serviceCalls":@(gCreateCalls),@"confirmCalls":@(gConfirmCalls),@"serviceReplies":@(gReplies),@"uiActionCalls":@0,@"pluginRetryCount":@0};

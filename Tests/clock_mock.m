@@ -7,6 +7,7 @@
 #import <float.h>
 #import <math.h>
 #import <stdio.h>
+#import <string.h>
 #import "../WDGClock.h"
 
 typedef NS_ENUM(NSUInteger, WDGFixtureMode) {
@@ -128,7 +129,7 @@ static void FixtureValidateShape(NSDictionary *sample) {
     REQUIRE([sample[@"valid"] isKindOfClass:NSNumber.class], @"valid is not NSNumber");
     REQUIRE([sample[@"status"] isKindOfClass:NSString.class], @"status is not NSString");
     NSSet *statuses = [NSSet setWithArray:@[
-        @"native_recent", @"cache_only", @"stale", @"future", @"unstable",
+        @"native_recent", @"measured", @"cache_only", @"stale", @"future", @"unstable",
         @"out_of_range", @"unavailable", @"clock_changed"
     ]];
     REQUIRE([statuses containsObject:sample[@"status"]], @"unknown clock status");
@@ -152,7 +153,8 @@ static void FixtureValidateShape(NSDictionary *sample) {
     REQUIRE([sample[@"readDurationMs"] doubleValue] >= 0.0, @"readDurationMs is negative");
     REQUIRE([sample[@"reason"] isKindOfClass:NSString.class] && [sample[@"reason"] length] > 0,
             @"reason is missing");
-    REQUIRE([sample[@"source"] isEqual:@"WDTNServerClockProofreader"], @"source is wrong");
+    REQUIRE([sample[@"source"] isEqual:[sample[@"status"] isEqual:@"measured"] ? @"thor.weidian.com" : @"WDTNServerClockProofreader"],
+            @"source is wrong");
     REQUIRE([sample[@"clockGeneration"] isKindOfClass:NSNumber.class],
             @"clockGeneration is missing");
 }
@@ -442,6 +444,126 @@ static void FixtureInvalidationCases(void) {
             @"new marker sample did not restore deadline conversion");
 }
 
+// ---- Active calibration (offset math + driver) ------------------------------
+static void FixtureSolverCases(void) {
+    double theta = 0, half = 0; NSUInteger used = 99;
+    REQUIRE(!WDGSolveTimeProbes(NULL, 0, &theta, &half, &used) && used == 0, @"empty probe set solved");
+    const double trueTheta = 1765000000.25; // server epoch s - monotonic s
+    const double rtt = 0.040;
+    WDGTimeProbe probes[8];
+    for (int i = 0; i < 8; ++i) {
+        double send = 1000.0 + i * 1.137;                 // staggered phases
+        double stamp = send + rtt / 2.0 + trueTheta;       // server stamps mid-flight
+        probes[i] = (WDGTimeProbe){send, send + rtt, floor(stamp)};
+    }
+    REQUIRE(!WDGSolveTimeProbes(probes, 1, &theta, &half, &used) && used == 1, @"single probe must not count as calibrated");
+    REQUIRE(WDGSolveTimeProbes(probes, 8, &theta, &half, &used), @"consistent probes not solved");
+    REQUIRE(used == 8, @"consistent probe dropped");
+    REQUIRE(fabs(theta - trueTheta) <= half + 1e-9, @"true offset outside the reported bound");
+    REQUIRE(half <= 0.5 && half >= rtt / 2.0 - 1e-9, @"bound not tightened by staggered probes");
+
+    // Bisection-timed probes reach roughly RTT/2.
+    WDGTimeProbe timed[8]; NSUInteger n = 0; double now = 2000.0;
+    double guess = 0;
+    for (int i = 0; i < 8; ++i) {
+        double send = n ? WDGNextProbeSendTime(guess, rtt, now) : now;
+        REQUIRE(send >= now, @"next probe scheduled in the past");
+        timed[n++] = (WDGTimeProbe){send, send + rtt, floor(send + rtt / 2.0 + trueTheta + (i % 2 ? 0.004 : -0.004))};
+        now = send + rtt + 0.01;
+        if (n == 1) guess = timed[0].serverSecond + 0.5 - (timed[0].sendMono + timed[0].recvMono) / 2.0;
+        else if (WDGSolveTimeProbes(timed, n, &theta, &half, &used)) guess = theta;
+    }
+    REQUIRE(WDGSolveTimeProbes(timed, n, &theta, &half, &used), @"timed probes not solved");
+    REQUIRE(fabs(theta - trueTheta) <= half + 1e-9, @"timed estimate outside bound");
+    REQUIRE(half <= rtt / 2.0 + 0.01, [NSString stringWithFormat:@"timed probes did not converge: ±%.4f", half]);
+
+    // A probe from a skewed edge server is skipped, not averaged in.
+    WDGTimeProbe mixed[9]; memcpy(mixed, probes, sizeof(probes));
+    mixed[8] = (WDGTimeProbe){1010.0, 1010.0 + 0.010, floor(1010.0 + 0.005 + trueTheta) + 3.0};
+    REQUIRE(WDGSolveTimeProbes(mixed, 9, &theta, &half, &used), @"mixed probes not solved");
+    REQUIRE(fabs(theta - trueTheta) <= half + 1e-9, @"skewed probe corrupted the estimate");
+
+    // Malformed probes are ignored.
+    WDGTimeProbe bad[3] = {{NAN, 1, 2}, {5, 4, 1765001000}, {1, 2, INFINITY}};
+    REQUIRE(!WDGSolveTimeProbes(bad, 3, &theta, &half, &used) && used == 0, @"malformed probes accepted");
+
+    double send = WDGNextProbeSendTime(0.3, 0.05, 10.0);
+    double landing = send + 0.3 + 0.025;
+    REQUIRE(send >= 10.02 - 1e-9 && fabs(landing - round(landing)) < 1e-6, @"probe not aimed at a second boundary");
+}
+
+static NSDictionary *FixtureRunCalibration(void) {
+    __block NSDictionary *result = nil;
+    WDGCalibrateServerClock(^(NSDictionary *calibration) { result = calibration; });
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:20.0];
+    while (!result && limit.timeIntervalSinceNow > 0)
+        [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    REQUIRE(result != nil, @"calibration did not finish within 20 s");
+    return result;
+}
+
+static void FixtureActiveCalibrationCases(void) {
+    FixtureResetNative();
+    const double aheadS = 1.5, rtt = 0.030;
+    const double trueTheta = NSDate.date.timeIntervalSince1970 - WDGMonotonicSeconds() + aheadS;
+    WDGSetClockProbeForTesting(^(WDGClockProbeCompletion done) {
+        double send = WDGMonotonicSeconds();
+        double stamp = floor(send + rtt / 2.0 + trueTheta);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rtt * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            done(YES, send, WDGMonotonicSeconds(), stamp);
+        });
+    });
+    NSDictionary *idle = WDGServerClockCalibration();
+    REQUIRE([idle[@"state"] isEqual:@"idle"], @"calibration not idle after reset");
+    NSDictionary *cal = FixtureRunCalibration();
+    REQUIRE([cal[@"state"] isEqual:@"ok"], [NSString stringWithFormat:@"calibration failed: %@", cal]);
+    double errorMs = [cal[@"errorMs"] doubleValue], offsetMs = [cal[@"offsetMs"] doubleValue];
+    REQUIRE(errorMs > 0 && errorMs <= 80, [NSString stringWithFormat:@"error bound too wide: %.1f ms", errorMs]);
+    REQUIRE(fabs(offsetMs - aheadS * 1000.0) <= errorMs + 10.0,
+            [NSString stringWithFormat:@"measured %.1f ms, expected %.0f", offsetMs, aheadS * 1000.0]);
+    REQUIRE([cal[@"probesUsed"] unsignedIntegerValue] >= 2, @"too few probes used");
+
+    NSDictionary *sample = WDGReadServerClock();
+    FixtureValidateShape(sample);
+    REQUIRE([sample[@"status"] isEqual:@"measured"] && [sample[@"valid"] boolValue], @"measured sample not preferred");
+    REQUIRE([sample[@"nativeStatus"] isEqual:@"cache_only"], @"native status not kept for diagnostics");
+    REQUIRE(fabs([sample[@"offsetMs"] doubleValue] - aheadS * 1000.0) <= errorMs + 10.0, @"sample offset off");
+    NSDate *due = [NSDate dateWithTimeIntervalSinceNow:60.0];
+    NSString *reason = @"sentinel";
+    NSDate *local = WDGLocalDeadlineFromClock(due, sample, &reason);
+    REQUIRE(local && reason == nil, @"measured sample not convertible");
+    REQUIRE(fabs((due.timeIntervalSince1970 - local.timeIntervalSince1970) - aheadS) <= (errorMs + 10.0) / 1000.0,
+            @"deadline not shifted by the measured offset");
+
+    // A wall-clock change notice invalidates samples read before it, but the
+    // monotonic-anchored calibration stays usable without a native marker.
+    WDGInvalidateServerClock();
+    reason = nil;
+    REQUIRE(!WDGLocalDeadlineFromClock(due, sample, &reason) && reason.length, @"pre-change sample stayed usable");
+    NSDictionary *after = WDGReadServerClock();
+    REQUIRE([after[@"status"] isEqual:@"measured"], @"calibration lost after invalidation");
+    REQUIRE(WDGLocalDeadlineFromClock(due, after, &reason) != nil, @"post-change measured sample rejected");
+
+    // Failed run: nothing measured, native result returned with the state.
+    WDGSetClockProbeForTesting(^(WDGClockProbeCompletion done) { done(NO, 0, 0, NAN); });
+    NSDictionary *failed = FixtureRunCalibration();
+    REQUIRE([failed[@"state"] isEqual:@"failed"] && [failed[@"reason"] length], @"failed run not reported");
+    NSDictionary *fallback = WDGReadServerClock();
+    REQUIRE(![fallback[@"status"] isEqual:@"measured"] && [fallback[@"calibrationState"] isEqual:@"failed"],
+            @"failed calibration produced a measured sample");
+
+    // Server more than 60 s away is refused (the converter could not use it).
+    const double farTheta = NSDate.date.timeIntervalSince1970 - WDGMonotonicSeconds() + 120.0;
+    WDGSetClockProbeForTesting(^(WDGClockProbeCompletion done) {
+        double send = WDGMonotonicSeconds();
+        done(YES, send, send + 0.02, floor(send + 0.01 + farTheta));
+    });
+    NSDictionary *far = FixtureRunCalibration();
+    REQUIRE([far[@"state"] isEqual:@"failed"], @"out-of-range offset accepted");
+    WDGSetClockProbeForTesting(nil);
+}
+
 int main(int argc, const char *argv[]) {
     (void)argc;
     (void)argv;
@@ -456,6 +578,8 @@ int main(int argc, const char *argv[]) {
         FixtureCase(@"pure deadline conversion", ^{ FixturePureConversionCases(); });
         FixtureCase(@"deadline rejection and format guards", ^{ FixtureConversionRejectionCases(); });
         FixtureCase(@"invalidation requires a new marker", ^{ FixtureInvalidationCases(); });
+        FixtureCase(@"offset solver and probe timing", ^{ FixtureSolverCases(); });
+        FixtureCase(@"active calibration", ^{ FixtureActiveCalibrationCases(); });
         fprintf(stdout, "clock_mock assertions: %lu\n", (unsigned long)gAssertions);
         fprintf(stdout, "clock_mock: %lu passed, %lu failed\n",
                 (unsigned long)gCasesPassed, (unsigned long)gCasesFailed);

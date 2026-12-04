@@ -14,7 +14,7 @@
 #import <string.h>
 
 NSString * const WDGStateDidChange = @"WDGStateDidChange";
-NSString * const WDGVersion = @"0.10.1";
+NSString * const WDGVersion = @"0.10.2";
 #ifndef WDG_BUILD_ID
 #define WDG_BUILD_ID "local-unbuilt"
 #endif
@@ -24,8 +24,12 @@ static NSError *WGDError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"WeidianGrab" code:code userInfo:@{NSLocalizedDescriptionKey:message}];
 }
 
+// A usable server-clock sample: our own measurement or the App's recent one.
+static BOOL WDGSyncedClockStatus(id status) {
+    return [status isEqual:@"native_recent"]||[status isEqual:@"measured"];
+}
 static BOOL WDGNativeClockMode(NSDictionary *sample) {
-    return [sample[@"valid"] isKindOfClass:NSNumber.class] && [sample[@"valid"] boolValue] && [sample[@"status"] isEqual:@"native_recent"] &&
+    return [sample[@"valid"] isKindOfClass:NSNumber.class] && [sample[@"valid"] boolValue] && WDGSyncedClockStatus(sample[@"status"]) &&
         [sample[@"offsetMs"] isKindOfClass:NSNumber.class] && isfinite([sample[@"offsetMs"] doubleValue]);
 }
 static BOOL WDGClockOffsetsMatch(NSDictionary *a, NSDictionary *b) {
@@ -465,7 +469,7 @@ id WDGVisibleDetailController(NSString **reason) {
     }
     return @{@"version":WDGVersion,@"build":WDGBuildID,@"captureEnabled":@(self.captureEnabled),
              @"snapshot":self.snapshot?:@{},@"task":[self.task copy],@"events":[self.recent copy],
-             @"firedCount":@(self.firedCount),@"ioError":self.ioError?:@"",@"storagePath":self.storagePath,@"receipt":self.lastReceipt?:@{},@"transport":[WDGOrderService diagnostics],@"cart":WDGCartDiagnostics(),@"clock":WDGCachedClockStatus(self.serverClock),@"ads":WDGAdsDiagnostics(),@"retryEnabled":@(self.cartRetryEnabled),@"retryWindow":@(self.cartRetryWindow),@"retryMaxCalls":@(WDGDefaultRetryTiming().maxCreateCalls),@"keepAlive":WDGKeepAliveStatus()};
+             @"firedCount":@(self.firedCount),@"ioError":self.ioError?:@"",@"storagePath":self.storagePath,@"receipt":self.lastReceipt?:@{},@"transport":[WDGOrderService diagnostics],@"cart":WDGCartDiagnostics(),@"clock":WDGCachedClockStatus(self.serverClock),@"ads":WDGAdsDiagnostics(),@"retryEnabled":@(self.cartRetryEnabled),@"retryWindow":@(self.cartRetryWindow),@"retryMaxCalls":@(WDGDefaultRetryTiming().maxCreateCalls),@"keepAlive":WDGKeepAliveStatus(),@"calibration":WDGServerClockCalibration()};
 }
 - (void)setAdsEnabled:(BOOL)enabled {
     if(![NSThread isMainThread]){dispatch_async(dispatch_get_main_queue(), ^{[self setAdsEnabled:enabled];});return;}
@@ -479,6 +483,53 @@ id WDGVisibleDetailController(NSString **reason) {
     self.serverClock=[WDGReadServerClock() copy];
     // A passive display refresh never reconfigures a task or its service.
     [NSNotificationCenter.defaultCenter postNotificationName:WDGStateDidChange object:self];
+}
+- (void)calibrateServerClockMaxAge:(NSTimeInterval)maxAge completion:(void (^)(void))completion {
+    if(!NSThread.isMainThread){dispatch_async(dispatch_get_main_queue(), ^{[self calibrateServerClockMaxAge:maxAge completion:completion];});return;}
+    NSDictionary *cal=WDGServerClockCalibration();
+    if(maxAge>0&&[cal[@"state"] isEqual:@"ok"]&&[cal[@"fresh"] boolValue]&&[cal[@"ageS"] doubleValue]<=maxAge){
+        [self refreshServerClock];if(completion)completion();return;
+    }
+    __weak WDGCore *weakSelf=self;
+    WDGCalibrateServerClock(^(NSDictionary *result){
+        WDGCore *core=weakSelf;
+        if(core){
+            core.serverClock=[WDGReadServerClock() copy];
+            [core recordEvent:@"clock_calibrated" details:@{@"result":result[@"state"]?:@"",@"reason":[result[@"state"] isEqual:@"ok"]?[NSString stringWithFormat:@"%+.0f ms ±%.0f ms",[result[@"offsetMs"] doubleValue],[result[@"errorMs"] doubleValue]]:(result[@"reason"]?:@"")}];
+            [core applyCalibrationToTask];
+            [NSNotificationCenter.defaultCenter postNotificationName:WDGStateDidChange object:core];
+        }
+        if(completion)completion();
+    });
+    [NSNotificationCenter.defaultCenter postNotificationName:WDGStateDidChange object:self];
+}
+// Feed a fresh measured offset to an armed cart task before its warmup. Only
+// the due instant moves (same announced server time); retry, lanes and grab
+// logic are untouched. A task that fell back after a wall-clock jump stays local.
+- (void)applyCalibrationToTask {
+    if(![self.task[@"action"] isEqual:@"preheatOnce"]||![self.task[@"state"] isEqual:@"armed"])return;
+    if([self.task[@"clockMode"] isEqual:@"local_fallback"])return;
+    NSDictionary *fresh=[WDGReadServerClock() copy];
+    if(![fresh[@"status"] isEqual:@"measured"]||!WDGNativeClockMode(fresh))return;
+    NSDate *announced=[NSDate dateWithTimeIntervalSince1970:[self.task[@"announcedDueAt"] doubleValue]];
+    NSString *why=nil;NSDate *freshLocal=WDGLocalDeadlineFromClock(announced,fresh,&why);
+    if(!freshLocal)return;
+    NSTimeInterval now=NSDate.date.timeIntervalSince1970,newDue=freshLocal.timeIntervalSince1970,oldDue=[self.task[@"dueAt"] doubleValue];
+    BOOL wasSynced=WDGSyncedClockStatus(self.task[@"clockMode"]);
+    if(wasSynced&&fabs(newDue-oldDue)<0.005){self.task[@"clockSample"]=fresh;return;}
+    // Never move a task whose warmup is (almost) due or would be in the past.
+    if(now>oldDue-5.5||now>newDue-5.5)return;
+    self.task[@"dueAt"]=@(newDue);self.task[@"fireAt"]=@(newDue-5);self.task[@"warmupAt"]=@(newDue-5);
+    self.task[@"clockMode"]=@"measured";self.task[@"serverClockOk"]=@YES;
+    self.task[@"clockOffsetMs"]=fresh[@"offsetMs"]?:@0;self.task[@"serverOffsetMs"]=self.task[@"clockOffsetMs"];
+    self.task[@"clockSource"]=fresh[@"source"]?:@"thor.weidian.com";self.task[@"clockSample"]=fresh;
+    self.task[@"clockRawOffsetMs"]=fresh[@"rawOffsetMs"]?:NSNull.null;self.task[@"clockRawMarker"]=fresh[@"updatedAtServerMs"]?:NSNull.null;
+    self.task[@"clockSampledAt"]=fresh[@"sampledAt"]?:@0;self.task[@"clockSampledUptime"]=fresh[@"sampledUptime"]?:@0;
+    self.task[@"clockGeneration"]=fresh[@"clockGeneration"]?:@0;self.task[@"clockReason"]=fresh[@"reason"]?:@"";
+    WDGTaskGateArm(&_taskGate,newDue-5,[self.task[@"lateLimit"] doubleValue]);
+    [self.preparedService updateDueAt:freshLocal];
+    [self recordEvent:@"clock_adjusted" details:@{@"taskId":self.task[@"id"]?:@"",@"reason":[NSString stringWithFormat:@"主动对时后开抢时刻调整 %+.0f 毫秒",(newDue-oldDue)*1000]}];
+    [self persist];
 }
 - (void)persist {
     // Call only on the main queue. All persisted fields are our own metadata or
@@ -685,7 +736,7 @@ id WDGVisibleDetailController(NSString **reason) {
         self.task[@"maximumTotal"]=maximum.stringValue;self.task[@"concurrentLanes"]=@(self.cartLanes);
         self.task[@"retryEnabled"]=@(retryOn);self.task[@"retryWindow"]=@(retryWindow);
         self.task[@"retryMaxCalls"]=@(WDGDefaultRetryTiming().maxCreateCalls);
-        self.task[@"clockMode"]=native?@"native_recent":@"local";
+        self.task[@"clockMode"]=native?clock[@"status"]:@"local";
         self.task[@"clockOffsetMs"]=native?clock[@"offsetMs"]:@0;
         self.task[@"clockSource"]=clock[@"source"]?:@"none";
         self.task[@"clockRawMarker"]=clock[@"updatedAtServerMs"]?:NSNull.null;
@@ -695,7 +746,6 @@ id WDGVisibleDetailController(NSString **reason) {
         self.task[@"clockGeneration"]=clock[@"clockGeneration"]?:@0;
         self.task[@"clockSample"]=clock;self.task[@"clockReason"]=clock[@"reason"]?:@"";
         self.task[@"serverOffsetMs"]=self.task[@"clockOffsetMs"];self.task[@"serverClockOk"]=@(native);
-        if(!native)self.task[@"reason"]=@"未校准，按手机时间开抢";
     }
     // Inside the last five seconds, start the same one warmup immediately.
     // Persist the exact T-5 instant; do not add an early Create or a retry.
@@ -727,7 +777,7 @@ id WDGVisibleDetailController(NSString **reason) {
     // while the App is inactive and fires once it is active again.
     BOOL paused=[self.task[@"action"] isEqual:@"detailOnce"]&&UIApplication.sharedApplication.applicationState!=UIApplicationStateActive;
     WDGTickDecision decision=WDGTaskGateTick(&_taskGate,now,paused);
-    if(decision==WDGTickWait)return;
+    if(decision==WDGTickWait&&!cartTask)return;
     if(decision==WDGTickPaused){
         if(![self.task[@"reason"] isEqual:@"已到点，回到微店商品页后继续"]){
             self.task[@"reason"]=@"已到点，回到微店商品页后继续";
@@ -737,7 +787,9 @@ id WDGVisibleDetailController(NSString **reason) {
     }
     if(decision==WDGTickExpired){[self cancelTask:[NSString stringWithFormat:@"恢复运行时已超过开抢窗口（%.0f 秒），未提交",[self.task[@"lateLimit"] doubleValue]]];return;}
     if(decision==WDGTickIdle){[timer invalidate];self.timer=nil;return;}
-    if(cartTask&&[self.task[@"clockMode"] isEqual:@"native_recent"]){
+    if(cartTask&&decision==WDGTickWait)[self maybePreSaleCalibration:now];
+    if(decision==WDGTickWait)return;
+    if(cartTask&&WDGSyncedClockStatus(self.task[@"clockMode"])){
         // Fire-time recheck never cancels: a valid moved offset re-targets the
         // local due time, an unusable sample keeps the offset frozen at arm.
         NSDictionary *fresh=[WDGReadServerClock() copy];self.serverClock=fresh;
@@ -1108,6 +1160,17 @@ id WDGVisibleDetailController(NSString **reason) {
     if([self.task[@"action"] isEqual:@"preheatOnce"])[self checkClockConsistency:nil];
     [self recordEvent:@"app_foreground" details:@{@"taskId":self.task[@"id"]?:@"",@"state":self.task[@"state"]?:@""}];
 }
+// One more active calibration ~45 s before the sale so the offset used at
+// the due instant is minutes old at most. Needs >=20 s left (a run takes
+// <=12 s and the warmup starts at T-5); skipped if one is under a minute old.
+- (void)maybePreSaleCalibration:(NSTimeInterval)now {
+    if([self.task[@"preSaleCalibration"] boolValue]||[self.task[@"clockMode"] isEqual:@"local_fallback"])return;
+    NSTimeInterval left=[self.task[@"dueAt"] doubleValue]-now;
+    if(!(left<=45))return;
+    self.task[@"preSaleCalibration"]=@YES;
+    if(left<20)return;
+    [self calibrateServerClockMaxAge:60 completion:nil];
+}
 // Wall clock vs a sleep-inclusive monotonic clock. Locking the phone no longer
 // looks like a clock change. A real jump (or SignificantTimeChange with a
 // jump) invalidates the native sample and falls back to phone time; the task
@@ -1125,7 +1188,7 @@ id WDGVisibleDetailController(NSString **reason) {
     // Re-baseline first so one jump is handled exactly once.
     self.task[@"armedAt"]=@(NSDate.date.timeIntervalSince1970);self.task[@"armedMono"]=@(WDGMonotonicSeconds());
     NSString *taskID=self.task[@"id"]?:@"";
-    if([self.task[@"clockMode"] isEqual:@"native_recent"]){
+    if(WDGSyncedClockStatus(self.task[@"clockMode"])){
         NSTimeInterval announced=[self.task[@"announcedDueAt"] doubleValue];
         self.task[@"clockMode"]=@"local_fallback";self.task[@"serverClockOk"]=@NO;
         self.task[@"dueAt"]=@(announced);self.task[@"fireAt"]=@(announced-5);self.task[@"warmupAt"]=@(announced-5);
@@ -1133,8 +1196,8 @@ id WDGVisibleDetailController(NSString **reason) {
             WDGTaskGateArm(&_taskGate,MAX(NSDate.date.timeIntervalSince1970,announced-5),[self.task[@"lateLimit"] doubleValue]);
         [self.preparedService updateDueAt:[NSDate dateWithTimeIntervalSince1970:announced]];
     }
+    // Diagnostic only: the clock row already tells the user which time is used.
     self.task[@"clockReason"]=reason;
-    self.task[@"reason"]=[NSString stringWithFormat:@"%@，改按手机时间继续",reason];
     [self recordEvent:@"clock_fallback" details:@{@"taskId":taskID,@"reason":reason,@"clockMode":self.task[@"clockMode"]?:@"local"}];
 }
 - (void)clockChanged:(NSNotification *)n {

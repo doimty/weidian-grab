@@ -55,7 +55,7 @@ static BOOL WGCRealisticEpoch(double ms) {
     // Reject seconds mistaken for milliseconds, zero initialization and overflow.
     return isfinite(ms) && ms >= 946684800000.0 && ms <= 4102444800000.0;
 }
-static NSDictionary *WGCReadLocked(void) {
+static NSDictionary *WGCReadNativeLocked(void) {
     NSMutableDictionary *sample = [@{
         @"valid":@NO, @"status":@"unavailable", @"offsetMs":NSNull.null,
         @"source":@"WDTNServerClockProofreader",
@@ -146,8 +146,22 @@ static NSDictionary *WGCReadLocked(void) {
     sample[@"reason"]=@"读取微店最近校准缓存；未测量网络延迟或绝对精度";
     return [sample copy];
 }
+static NSDictionary *WGCMeasuredSampleLocked(void);
 NSDictionary *WDGReadServerClock(void) {
-    @synchronized (WDGClockState.class) { return WGCReadLocked(); }
+    @synchronized (WDGClockState.class) {
+        NSDictionary *native=WGCReadNativeLocked();
+        NSDictionary *measured=WGCMeasuredSampleLocked();
+        NSString *nativeStatus=native[@"status"]?:@"unavailable";
+        if ([measured[@"valid"] boolValue]) {
+            NSMutableDictionary *m=[measured mutableCopy];
+            m[@"nativeStatus"]=nativeStatus;
+            if ([native[@"valid"] boolValue]) m[@"nativeOffsetMs"]=native[@"offsetMs"];
+            return [m copy];
+        }
+        NSMutableDictionary *n=[native mutableCopy];
+        n[@"calibrationState"]=measured[@"state"]?:@"idle";
+        return [n copy];
+    }
 }
 long long WDGServerClockOffsetMs(BOOL *valid) {
     NSDictionary *sample=WDGReadServerClock();
@@ -171,7 +185,10 @@ NSDate *WDGLocalDeadlineFromClock(NSDate *serverDate, NSDictionary *sample, NSSt
         CFGetTypeID((__bridge CFTypeRef)offset)==CFBooleanGetTypeID() || !isfinite(t0) || !isfinite(u0)) WGC_INVALID(@"校准偏差格式无效");
     @synchronized (WDGClockState.class) {
         NSNumber *epoch=sample[@"clockGeneration"];
-        if (gRequireNewMarker || (epoch && epoch.unsignedIntegerValue!=gClockGeneration)) WGC_INVALID(@"系统时间改变后，旧校准样本已失效");
+        // A measured sample is anchored on the monotonic clock, so it does not
+        // wait for a new native marker; it still must be read after the change.
+        BOOL measured=[sample[@"status"] isEqual:@"measured"];
+        if ((gRequireNewMarker && !measured) || (epoch && epoch.unsignedIntegerValue!=gClockGeneration)) WGC_INVALID(@"系统时间改变后，旧校准样本已失效");
     }
     double age=WGCUptime()-u0, wallAge=NSDate.date.timeIntervalSince1970-t0;
     if (age < -0.01 || age > WGCMaxSnapshotAge) WGC_INVALID(@"读取样本已过期，请重新读取微店时钟");
@@ -181,4 +198,233 @@ NSDate *WDGLocalDeadlineFromClock(NSDate *serverDate, NSDictionary *sample, NSSt
     if(reason)*reason=nil;
     return [NSDate dateWithTimeIntervalSince1970:local];
 #undef WGC_INVALID
+}
+
+// ---- Active calibration ----------------------------------------------------
+// The native offset above only exists after Thor answered a request with its
+// code-40 time correction, so it is usually missing or stale. Here we measure
+// the offset ourselves: HEAD https://thor.weidian.com/ (the order host) and
+// read the HTTP Date header. Date has 1 s resolution, so probes are timed to
+// straddle the predicted server-second boundary; intersecting the per-probe
+// bounds shrinks the uncertainty to roughly one round trip. The result is
+// stored as theta = server epoch s - monotonic s, so a later wall-clock change
+// on the phone does not invalidate it.
+static NSString * const WGCProbeURL = @"https://thor.weidian.com/";
+static const NSUInteger WGCMaxProbes = 8;
+static const NSUInteger WGCMinProbes = 3;
+static const NSUInteger WGCMaxProbeFailures = 3;
+static const double WGCCalibrationBudget = 12.0;     // seconds per run
+static const double WGCCalibrationMaxAge = 1800.0;    // usable for 30 min
+static const double WGCDriftPerSecond = 50e-6;        // crystal drift bound
+static const double WGCMaxHalfWidth = 0.6;            // reject worse than ±0.6 s
+
+static BOOL gCalRunning, gCalValid, gCalEverRan;
+static double gCalTheta, gCalHalfWidth, gCalMono, gCalMinRtt;
+static NSUInteger gCalUsed, gCalProbes;
+static NSString *gCalReason;
+static NSMutableArray *gCalWaiters;
+static WDGClockProbe gTestProbe;
+static NSUInteger gCalRun;
+
+BOOL WDGSolveTimeProbes(const WDGTimeProbe *probes, NSUInteger count, double *theta, double *halfWidth, NSUInteger *used) {
+    if (used) *used=0;
+    if (!probes || count==0) return NO;
+    NSMutableArray<NSNumber *> *order=[NSMutableArray array];
+    for (NSUInteger i=0;i<count;i++) {
+        WDGTimeProbe p=probes[i];
+        if (!isfinite(p.sendMono)||!isfinite(p.recvMono)||!isfinite(p.serverSecond)||p.recvMono<p.sendMono) continue;
+        [order addObject:@(i)];
+    }
+    [order sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        double ra=probes[a.unsignedIntegerValue].recvMono-probes[a.unsignedIntegerValue].sendMono;
+        double rb=probes[b.unsignedIntegerValue].recvMono-probes[b.unsignedIntegerValue].sendMono;
+        return ra<rb?NSOrderedAscending:(ra>rb?NSOrderedDescending:NSOrderedSame);
+    }];
+    double lo=-INFINITY, hi=INFINITY; NSUInteger n=0;
+    for (NSNumber *index in order) {
+        WDGTimeProbe p=probes[index.unsignedIntegerValue];
+        double l=p.serverSecond-p.recvMono, h=p.serverSecond+1.0-p.sendMono;
+        double nl=MAX(lo,l), nh=MIN(hi,h);
+        if (nl>nh) continue; // inconsistent with the faster probes: skip it
+        lo=nl; hi=nh; ++n;
+    }
+    if (used) *used=n;
+    if (n<2 || !isfinite(lo) || !isfinite(hi)) return NO;
+    if (theta) *theta=(lo+hi)/2.0;
+    if (halfWidth) *halfWidth=(hi-lo)/2.0;
+    return YES;
+}
+
+double WDGNextProbeSendTime(double theta, double rtt, double nowMono) {
+    if (!isfinite(theta) || !isfinite(nowMono)) return nowMono;
+    if (!isfinite(rtt) || rtt<0) rtt=0;
+    // Server stamps the reply about rtt/2 after send: aim that at second N.
+    double boundary=ceil(nowMono+0.02+theta+rtt/2.0);
+    return boundary-theta-rtt/2.0;
+}
+
+static NSDictionary *WGCCalibrationLocked(void) {
+    NSMutableDictionary *d=[NSMutableDictionary dictionary];
+    d[@"state"]=gCalRunning?@"running":(gCalValid?@"ok":(gCalEverRan?@"failed":@"idle"));
+    d[@"source"]=@"thor.weidian.com Date";
+    d[@"probes"]=@(gCalProbes);d[@"probesUsed"]=@(gCalUsed);
+    if (gCalReason) d[@"reason"]=gCalReason;
+    if (gCalValid) {
+        double age=MAX(0.0,WDGMonotonicSeconds()-gCalMono);
+        d[@"ageS"]=@(age);
+        d[@"errorMs"]=@((gCalHalfWidth+age*WGCDriftPerSecond)*1000.0);
+        d[@"minRttMs"]=@(gCalMinRtt*1000.0);
+        d[@"offsetMs"]=@((gCalTheta+WDGMonotonicSeconds())*1000.0-WGCWallMs());
+        d[@"fresh"]=@(age<=WGCCalibrationMaxAge);
+    }
+    return [d copy];
+}
+NSDictionary *WDGServerClockCalibration(void) {
+    @synchronized (WDGClockState.class) { return WGCCalibrationLocked(); }
+}
+
+static NSDictionary *WGCMeasuredSampleLocked(void) {
+    NSString *state=gCalRunning?@"running":(gCalValid?@"ok":(gCalEverRan?@"failed":@"idle"));
+    if (!gCalValid) return @{@"valid":@NO,@"state":state};
+    double w0=WGCWallMs(), m=WDGMonotonicSeconds(), w1=WGCWallMs();
+    double age=m-gCalMono;
+    if (!isfinite(age) || age<0 || age>WGCCalibrationMaxAge) return @{@"valid":@NO,@"state":@"expired"};
+    double wall=(w0+w1)/2.0;
+    long long offset=llround((m+gCalTheta)*1000.0-wall);
+    if (fabs((double)offset)>WGCMaxOffsetMs) return @{@"valid":@NO,@"state":@"out_of_range"};
+    double errorMs=(gCalHalfWidth+age*WGCDriftPerSecond)*1000.0;
+    return @{@"valid":@YES,@"status":@"measured",@"state":state,@"offsetMs":@(offset),@"rawOffsetMs":@(offset),
+             @"source":@"thor.weidian.com",@"sampledAt":@(w1/1000.0),@"sampledUptime":@(m),
+             @"readDurationMs":@(w1-w0),@"clockGeneration":@(gClockGeneration),
+             @"ageMs":@(age*1000.0),@"errorMs":@(errorMs),
+             @"updatedAtServerMs":@(llround((gCalMono+gCalTheta)*1000.0)),
+             @"accuracy":[NSString stringWithFormat:@"±%.0f ms",ceil(errorMs)],
+             @"reason":[NSString stringWithFormat:@"主动对时：偏差 %+lld 毫秒，误差约 ±%.0f 毫秒",offset,ceil(errorMs)]};
+}
+
+static dispatch_queue_t WGCQueue(void) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q=dispatch_queue_create("weidian.grab.clock", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+static NSURLSession *WGCSession(void) {
+    static NSURLSession *session; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *c=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        c.requestCachePolicy=NSURLRequestReloadIgnoringLocalCacheData;c.URLCache=nil;
+        c.HTTPShouldSetCookies=NO;c.HTTPCookieAcceptPolicy=NSHTTPCookieAcceptPolicyNever;
+        c.HTTPMaximumConnectionsPerHost=1;c.timeoutIntervalForRequest=3;c.timeoutIntervalForResource=4;
+        session=[NSURLSession sessionWithConfiguration:c];
+    });
+    return session;
+}
+static double WGCParseHTTPDate(NSString *text) {
+    if (![text isKindOfClass:NSString.class] || !text.length) return NAN;
+    static NSDateFormatter *f; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        f=[NSDateFormatter new];f.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        f.timeZone=[NSTimeZone timeZoneForSecondsFromGMT:0];f.dateFormat=@"EEE',' dd MMM yyyy HH':'mm':'ss z";
+    });
+    NSDate *d=nil;
+    @synchronized (f) { d=[f dateFromString:text]; }
+    return d?floor(d.timeIntervalSince1970):NAN;
+}
+static void WGCNetworkProbe(WDGClockProbeCompletion done) {
+    NSMutableURLRequest *r=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:WGCProbeURL]];
+    r.HTTPMethod=@"HEAD";r.timeoutInterval=3;r.cachePolicy=NSURLRequestReloadIgnoringLocalCacheData;
+    __block double send=0;
+    NSURLSessionDataTask *task=[WGCSession() dataTaskWithRequest:r completionHandler:^(__unused NSData *data, NSURLResponse *response, NSError *error) {
+        double recv=WDGMonotonicSeconds();
+        double server=NAN;
+        if (!error && [response isKindOfClass:NSHTTPURLResponse.class]) {
+            NSDictionary *h=((NSHTTPURLResponse *)response).allHeaderFields;
+            id date=nil;
+            for (id key in h) if ([key isKindOfClass:NSString.class] && [key caseInsensitiveCompare:@"Date"]==NSOrderedSame) date=h[key];
+            server=WGCParseHTTPDate(date);
+        }
+        done(isfinite(server), send, recv, server);
+    }];
+    send=WDGMonotonicSeconds();
+    [task resume];
+}
+
+static void WGCFinish(NSUInteger run, NSData *probes, NSUInteger failures) {
+    NSArray *waiters=nil; NSDictionary *result=nil;
+    @synchronized (WDGClockState.class) {
+        if (run!=gCalRun) return;
+        const WDGTimeProbe *p=probes.bytes; NSUInteger n=probes.length/sizeof(WDGTimeProbe);
+        double theta=0, half=0; NSUInteger used=0;
+        BOOL ok=WDGSolveTimeProbes(p,n,&theta,&half,&used);
+        double minRtt=INFINITY; for (NSUInteger i=0;i<n;i++) minRtt=MIN(minRtt,p[i].recvMono-p[i].sendMono);
+        gCalRunning=NO; gCalEverRan=YES; gCalProbes=n+failures; gCalUsed=used;
+        double offsetMs=ok?(theta+WDGMonotonicSeconds())*1000.0-WGCWallMs():0;
+        if (ok && half<=WGCMaxHalfWidth && fabs(offsetMs)<=WGCMaxOffsetMs) {
+            gCalValid=YES; gCalTheta=theta; gCalHalfWidth=half; gCalMono=WDGMonotonicSeconds(); gCalMinRtt=minRtt;
+            gCalReason=nil;
+        } else {
+            // Keep an earlier good result if it is still fresh.
+            if (gCalValid && WDGMonotonicSeconds()-gCalMono>WGCCalibrationMaxAge) gCalValid=NO;
+            gCalReason=!ok?(n==0?@"网络不可用":@"服务器时间不一致"):(fabs(offsetMs)>WGCMaxOffsetMs?@"手机时间偏差超过 60 秒":@"网络延迟过大");
+        }
+        waiters=[gCalWaiters copy]; [gCalWaiters removeAllObjects];
+        result=WGCCalibrationLocked();
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (id obj in waiters) { void (^w)(NSDictionary *)=obj; w(result); }
+    });
+}
+
+static void WGCStep(NSUInteger run, NSMutableData *probes, NSUInteger failures, double started) {
+    NSUInteger n=probes.length/sizeof(WDGTimeProbe);
+    const WDGTimeProbe *p=probes.bytes;
+    double theta=0, half=INFINITY; NSUInteger used=0;
+    BOOL solved=WDGSolveTimeProbes(p,n,&theta,&half,&used);
+    double minRtt=INFINITY; for (NSUInteger i=0;i<n;i++) minRtt=MIN(minRtt,p[i].recvMono-p[i].sendMono);
+    double now=WDGMonotonicSeconds();
+    // Stop once the bound is about as tight as the round trip allows.
+    BOOL tight=solved && n>=WGCMinProbes && half<=minRtt/2.0+0.008;
+    if (tight || n>=WGCMaxProbes || failures>=WGCMaxProbeFailures || now-started>WGCCalibrationBudget) {
+        WGCFinish(run, probes, failures); return;
+    }
+    double sendAt=now;
+    if (n>0) {
+        double guess=solved?theta:(p[0].serverSecond+0.5-(p[0].sendMono+p[0].recvMono)/2.0);
+        sendAt=WDGNextProbeSendTime(guess, isfinite(minRtt)?minRtt:0, now);
+        if (sendAt-started>WGCCalibrationBudget) { WGCFinish(run, probes, failures); return; }
+    }
+    WDGClockProbe probe=nil;
+    @synchronized (WDGClockState.class) { probe=gTestProbe; }
+    if (!probe) probe=^(WDGClockProbeCompletion done){ WGCNetworkProbe(done); };
+    double delay=MAX(0.0,sendAt-now);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)), WGCQueue(), ^{
+        @synchronized (WDGClockState.class) { if (run!=gCalRun) return; }
+        probe(^(BOOL ok, double s, double r, double server){
+            dispatch_async(WGCQueue(), ^{
+                NSUInteger f=failures;
+                if (ok && isfinite(s) && isfinite(r) && r>=s && isfinite(server)) {
+                    WDGTimeProbe tp={s,r,server}; [probes appendBytes:&tp length:sizeof(tp)];
+                } else ++f;
+                WGCStep(run, probes, f, started);
+            });
+        });
+    });
+}
+
+void WDGCalibrateServerClock(void (^completion)(NSDictionary *)) {
+    NSUInteger run=0;
+    @synchronized (WDGClockState.class) {
+        if (!gCalWaiters) gCalWaiters=[NSMutableArray array];
+        if (completion) [gCalWaiters addObject:[completion copy]];
+        if (gCalRunning) return;
+        gCalRunning=YES; run=++gCalRun;
+    }
+    dispatch_async(WGCQueue(), ^{ WGCStep(run, [NSMutableData data], 0, WDGMonotonicSeconds()); });
+}
+
+void WDGSetClockProbeForTesting(WDGClockProbe probe) {
+    @synchronized (WDGClockState.class) {
+        gTestProbe=[probe copy]; ++gCalRun;
+        gCalRunning=NO; gCalValid=NO; gCalEverRan=NO; gCalReason=nil; gCalProbes=0; gCalUsed=0;
+        [gCalWaiters removeAllObjects];
+    }
 }

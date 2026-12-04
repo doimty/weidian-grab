@@ -389,6 +389,8 @@ static const CGFloat kWDGMenuCheckSide=16;
 @property(nonatomic,strong) UIView *statusDot;
 @property(nonatomic,strong) UILabel *lanesBadge;
 @property(nonatomic,strong) UILabel *clockDetail;
+@property(nonatomic,strong) UIActivityIndicatorView *clockSpinner;
+@property(nonatomic) BOOL waitingForClock;
 @property(nonatomic,strong) UILabel *settingsDetail;
 @property(nonatomic,strong) UIDatePicker *datePicker;
 @property(nonatomic,strong) UIControl *timeButton;
@@ -556,6 +558,9 @@ static const CGFloat kWDGMenuCheckSide=16;
 - (void)openPanel {
     [self ensureWindow];if(!self.window)return;[self removeOverlayImmediately];WDGRefreshTradeSnapshot();
     [WDGCore.shared refreshServerClock];
+    // Measure the server offset whenever the panel opens (reuses a result
+    // under two minutes old) so 时间校准 is ready before a task is set.
+    [WDGCore.shared calibrateServerClockMaxAge:120 completion:nil];
     for(UIWindow *w in self.window.windowScene.windows)if(w.isKeyWindow&&w!=self.window)self.previousKey=w;
     if(!self.previousKey){id<UIApplicationDelegate> d=UIApplication.sharedApplication.delegate;if([d respondsToSelector:@selector(window)])self.previousKey=d.window;}
     if(!self.card)[self buildCard];
@@ -662,9 +667,13 @@ static const CGFloat kWDGMenuCheckSide=16;
     self.settingsDetail=[self rowDetail:nil];
     UIControl *settings=[self rowWithSymbol:@"slider.horizontal.3" title:[self rowTitle:@"抢购设置"] detail:self.settingsDetail value:nil chevron:YES];
     settings.accessibilityIdentifier=@"WDG.Settings";[settings addTarget:self action:@selector(showSettings) forControlEvents:UIControlEventTouchUpInside];
-    self.clockDetail=[self rowDetail:nil];self.clockDetail.text=[self clockSummary:WDGCore.shared.status[@"clock"]];
-    UIControl *clockRow=[self rowWithSymbol:@"checkmark.seal" title:[self rowTitle:@"时间校准"] detail:self.clockDetail value:nil chevron:NO];
-    clockRow.accessibilityIdentifier=@"WDG.ClockRow";clockRow.userInteractionEnabled=NO;
+    self.clockDetail=[self rowDetail:nil];self.clockDetail.text=[self clockRowSummary:WDGCore.shared.status];
+    self.clockSpinner=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    self.clockSpinner.hidesWhenStopped=YES;self.clockSpinner.translatesAutoresizingMaskIntoConstraints=NO;self.clockSpinner.userInteractionEnabled=NO;
+    [self.clockSpinner.widthAnchor constraintEqualToConstant:20].active=YES;
+    UIControl *clockRow=[self rowWithSymbol:@"checkmark.seal" title:[self rowTitle:@"时间校准"] detail:self.clockDetail value:self.clockSpinner chevron:NO];
+    clockRow.accessibilityIdentifier=@"WDG.ClockRow";clockRow.accessibilityHint=@"轻点重新校准";
+    [clockRow addTarget:self action:@selector(recalibrateClock) forControlEvents:UIControlEventTouchUpInside];
     // Two inset groups: what/when/how much, then how (settings + clock status).
     UIView *mainGroup=[self groupWithRows:@[product,self.timeButton,money]];
     UIView *infoGroup=[self groupWithRows:@[settings,clockRow]];
@@ -808,10 +817,7 @@ static NSString *WDGShortError(NSString *text) {
     else if(items.count){NSDictionary *first=items.firstObject;self.productLabel.text=first[@"title"]?:@"购物车商品";self.detailLabel.text=[NSString stringWithFormat:@"%@ · %@ × %@%@",source,first[@"skuTitle"]?:@"默认规格",first[@"quantity"]?:@"?",items.count>1?[NSString stringWithFormat:@" · 共 %lu 件",(unsigned long)items.count]:@""];}
     else {self.productLabel.text=@"选择商品";self.detailLabel.text=@"默认跟随购物车勾选，点此手动指定";}
     BOOL active=[@[@"armed",@"firing",@"preheating",@"waitingSale",@"sending"] containsObject:phase],unknown=[phase isEqual:@"unknown"];
-    // Keep-alive is shown honestly: audio keeps a locked phone running; without
-    // it iOS only grants a background task of roughly 30 seconds.
-    NSDictionary *keep=[state[@"keepAlive"] isKindOfClass:NSDictionary.class]?state[@"keepAlive"]:@{};
-    BOOL keepLimited=![keep[@"mode"] isEqual:@"audio"];
+    // Keep-alive / background mode is internal: it stays in 导出诊断 only.
     NSUInteger attempt=[task[@"attempt"] unsignedIntegerValue];
     NSTimeInterval now=NSDate.date.timeIntervalSince1970;
     NSTimeInterval windowLeft=[task[@"retryWindowEndsAt"] isKindOfClass:NSNumber.class]?[task[@"retryWindowEndsAt"] doubleValue]-now:-1;
@@ -819,7 +825,6 @@ static NSString *WDGShortError(NSString *text) {
     NSString *status=nil;
     if([@[@"armed",@"waitingSale"] containsObject:phase]){
         status=[NSString stringWithFormat:@"等待开抢 · %@",WDGCountdownText([task[@"dueAt"] doubleValue]-now)];
-        if(keepLimited)status=[status stringByAppendingString:@" · 后台受限"];
     } else if([phase isEqual:@"sending"]&&attempt>1){
         NSString *err=WDGShortError(lastError);
         status=err.length?[NSString stringWithFormat:@"第 %lu 次重试 · %@",(unsigned long)(attempt-1),err]:
@@ -838,8 +843,6 @@ static NSString *WDGShortError(NSString *text) {
     NSString *reason=[task[@"reason"] isKindOfClass:NSString.class]?task[@"reason"]:@"";
     if(lastError.length&&(active||unknown||[phase isEqual:@"failed"])&&[reason rangeOfString:lastError].location==NSNotFound)
         reason=reason.length?[NSString stringWithFormat:@"%@\n最近错误：%@",reason,lastError]:[@"最近错误：" stringByAppendingString:lastError];
-    if(active&&keepLimited&&[keep[@"audioIssue"] length])
-        reason=[reason stringByAppendingFormat:@"%@后台保活：%@",reason.length?@"\n":@"",keep[@"audioIssue"]];
     self.statusDetail.text=reason;self.statusDetail.hidden=!reason.length;
     UIColor *statusColor=[phase isEqual:@"apiSucceeded"]?UIColor.systemGreenColor:((unknown||[phase isEqual:@"failed"])?UIColor.systemOrangeColor:(active?[self accent]:UIColor.tertiaryLabelColor));
     self.statusDot.backgroundColor=statusColor;
@@ -848,7 +851,8 @@ static NSString *WDGShortError(NSString *text) {
     NSString *primaryTitle=unknown?@"请先核对订单结果":@"设置抢购";
     if(![[self.primaryButton titleForState:UIControlStateNormal] isEqualToString:primaryTitle])[self.primaryButton setTitle:primaryTitle forState:UIControlStateNormal];
     self.datePicker.enabled=!active&&!unknown;self.timeButton.enabled=!active&&!unknown;self.timeButton.alpha=self.timeButton.enabled?1:0.5;self.maximumAmount.enabled=!active&&!unknown;
-    self.clockDetail.text=[self clockSummary:state[@"clock"]];
+    self.clockDetail.text=[self clockRowSummary:state];
+    if([state[@"calibration"][@"state"] isEqual:@"running"])[self.clockSpinner startAnimating];else [self.clockSpinner stopAnimating];
     self.settingsDetail.text=[self settingsSummary];
     self.versionLabel.text=[NSString stringWithFormat:@"微店助手 %@ · %@",state[@"version"],state[@"build"]];
 }
@@ -1118,10 +1122,47 @@ static NSString *WDGShortError(NSString *text) {
 - (NSString *)formattedAmount:(NSDecimalNumber *)amount {
     NSNumberFormatter *formatter=[NSNumberFormatter new];formatter.locale=[[NSLocale alloc] initWithLocaleIdentifier:@"zh_CN"];formatter.numberStyle=NSNumberFormatterDecimalStyle;formatter.usesGroupingSeparator=NO;formatter.minimumFractionDigits=2;formatter.maximumFractionDigits=2;return [formatter stringFromNumber:amount]?:amount.stringValue;
 }
+// offsetMs = 微店服务器时间 - 手机时间 (positive: the phone is behind).
+static NSString *WDGCalibratedText(double offsetMs, double errorMs) {
+    NSString *text=[NSString stringWithFormat:@"已校准 · 偏差 %+.2f 秒",offsetMs/1000.0];
+    if(isfinite(errorMs)&&errorMs>=0)text=[text stringByAppendingFormat:@" · 误差 ±%.2f 秒",MAX(0.01,ceil(errorMs/10.0)/100.0)];
+    return text;
+}
+// Summary of a frozen clock sample (confirm sheets).
 - (NSString *)clockSummary:(NSDictionary *)clock {
-    if([clock[@"valid"] boolValue]&&[clock[@"status"] isEqual:@"native_recent"]&&[clock[@"offsetMs"] isKindOfClass:NSNumber.class])
-        return [NSString stringWithFormat:@"已对齐微店时间 · 偏差 %+.0f 毫秒",[clock[@"offsetMs"] doubleValue]];
-    return @"未校准 · 按手机时间开抢";
+    if([clock[@"valid"] boolValue]&&[clock[@"offsetMs"] isKindOfClass:NSNumber.class]){
+        if([clock[@"status"] isEqual:@"measured"])return WDGCalibratedText([clock[@"offsetMs"] doubleValue],[clock[@"errorMs"] doubleValue]);
+        if([clock[@"status"] isEqual:@"native_recent"])return WDGCalibratedText([clock[@"offsetMs"] doubleValue],NAN);
+    }
+    NSString *cal=[clock[@"calibrationState"] isKindOfClass:NSString.class]?clock[@"calibrationState"]:WDGServerClockCalibration()[@"state"];
+    return [cal isEqual:@"failed"]?@"校准失败 · 按手机时间开抢":@"未校准 · 按手机时间开抢";
+}
+// Live summary for the 时间校准 row.
+- (NSString *)clockRowSummary:(NSDictionary *)state {
+    NSDictionary *cal=[state[@"calibration"] isKindOfClass:NSDictionary.class]?state[@"calibration"]:@{};
+    NSString *phase=cal[@"state"];
+    if([phase isEqual:@"running"])return @"正在校准…";
+    if([phase isEqual:@"ok"]&&[cal[@"fresh"] boolValue]&&[cal[@"offsetMs"] isKindOfClass:NSNumber.class])
+        return WDGCalibratedText([cal[@"offsetMs"] doubleValue],[cal[@"errorMs"] doubleValue]);
+    NSDictionary *clock=state[@"clock"];
+    if([clock[@"valid"] boolValue]&&[clock[@"status"] isEqual:@"native_recent"])return WDGCalibratedText([clock[@"offsetMs"] doubleValue],NAN);
+    return [phase isEqual:@"failed"]?@"校准失败 · 按手机时间开抢":@"未校准 · 按手机时间开抢";
+}
+- (void)recalibrateClock {
+    if([WDGCore.shared.status[@"calibration"][@"state"] isEqual:@"running"])return;
+    [WDGCore.shared calibrateServerClockMaxAge:0 completion:nil];[self refresh];
+}
+// Run before a confirm sheet: reuse a calibration under 10 minutes old,
+// otherwise measure first (<=12 s, the row shows a spinner meanwhile).
+- (void)afterClockCalibration:(void (^)(void))then {
+    if(self.waitingForClock)return;
+    self.waitingForClock=YES;[self refresh];
+    __weak WDGPanel *weakSelf=self;
+    [WDGCore.shared calibrateServerClockMaxAge:600 completion:^{
+        WDGPanel *panel=weakSelf;if(!panel)return;
+        panel.waitingForClock=NO;[panel refresh];
+        if(panel.card&&!panel.card.hidden)then();
+    }];
 }
 - (NSDate *)localDeadlineForDate:(NSDate *)date clockSnapshot:(NSDictionary **)snapshot {
     [WDGCore.shared refreshServerClock];
@@ -1140,6 +1181,10 @@ static NSString *WDGShortError(NSString *text) {
     return local;
 }
 - (void)schedule {
+    if(![self maximumValue])return;[self endEditing];
+    [self afterClockCalibration:^{[self scheduleCalibrated];}];
+}
+- (void)scheduleCalibrated {
     NSDecimalNumber *maximum=[self maximumValue];if(!maximum)return;[self endEditing];
     NSArray *items=[[NSArray alloc] initWithArray:WDGCartSelectedLines() copyItems:YES];NSString *key=[WDGCartSnapshotKey() copy];NSArray *keys=[[items valueForKey:@"lineKey"] sortedArrayUsingSelector:@selector(compare:)];
     if(!items.count||!key.length){[self alert:@"还没选商品" message:@"在微店购物车勾选商品，或点面板上的商品行手动指定。"];return;}
@@ -1153,14 +1198,12 @@ static NSString *WDGShortError(NSString *text) {
     NSDictionary *core=WDGCore.shared.status;
     BOOL retryOn=[core[@"retryEnabled"] boolValue];
     NSUInteger window=[core[@"retryWindow"] unsignedIntegerValue]?:60,maxCalls=[core[@"retryMaxCalls"] unsignedIntegerValue]?:200;
-    BOOL audio=[core[@"keepAlive"][@"audioDeclared"] boolValue];
     NSMutableArray<NSString *> *notes=[NSMutableArray array];
     [notes addObject:[NSString stringWithFormat:@"• 到点直接下单，实付超过 ¥%@ 就不下单；不会自动付款。",[self formattedAmount:maximum]]];
     if(retryOn)[notes addObject:[NSString stringWithFormat:@"• 失败后约每 0.3 秒重试，最长 %lu 秒、最多 %lu 次请求，遇到售罄等明确失败即停止。",(unsigned long)window,(unsigned long)maxCalls]];
     else [notes addObject:@"• 自动重试已关闭，只提交一次。"];
     if(lanes>1)[notes addObject:[NSString stringWithFormat:@"• 每次同时发出 %lu 路请求，最多可能下 %lu 单，合计最高 ¥%@。",(unsigned long)lanes,(unsigned long)lanes,[self formattedAmount:total]]];
     if(retryOn||lanes>1)[notes addObject:@"• 结果未知的请求可能多出未付款订单，请到微店订单列表核对。"];
-    [notes addObject:audio?@"• 切到后台或锁屏后用静音音频保持运行，任务照常执行。":@"• 微店未开启后台音频，切到后台约 30 秒后可能被系统暂停。"];
     NSString *sheetTitle=lanes>1?[NSString stringWithFormat:@"确认 %lu 路抢购",(unsigned long)lanes]:@"确认抢购";
     NSString *primaryTitle=lanes>1?[NSString stringWithFormat:@"确认 %lu 路 · 可能多单",(unsigned long)lanes]:@"确认抢购";
     NSString *retryValue=retryOn?[NSString stringWithFormat:@"开 · 最长 %lu 秒",(unsigned long)window]:@"关 · 只提交一次";
@@ -1179,6 +1222,12 @@ static NSString *WDGShortError(NSString *text) {
 // 详情页直提：复用同一套时间选择与确认 sheet，但确认后只 arm detailOnce；
 // 到点由 WDGCore 先点页面自己的「立即购买」，再提交新出现的确认页。
 - (void)scheduleDetailOnce {
+    [self endEditing];
+    NSString *detailReason=nil;
+    if(!WDGVisibleDetailController(&detailReason)){[self alert:@"请先打开商品详情页" message:detailReason];return;}
+    [self afterClockCalibration:^{[self scheduleDetailOnceCalibrated];}];
+}
+- (void)scheduleDetailOnceCalibrated {
     [self endEditing];
     NSString *detailReason=nil;
     if(!WDGVisibleDetailController(&detailReason)){[self alert:@"请先打开商品详情页" message:detailReason];return;}

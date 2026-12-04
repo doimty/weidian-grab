@@ -18,6 +18,11 @@ FOUNDATION_EXPORT NSString * const WDGBuildID;
 // Explicit passive read for the panel/new tasks; never sends a request or
 // changes an already armed deadline. Status itself does not read native state.
 - (void)refreshServerClock;
+// Active calibration against Weidian's order host (see WDGClock.h). Skipped
+// when a calibration younger than maxAge seconds exists (pass 0 to force).
+// completion runs on the main queue. A finished calibration is also fed to an
+// armed cart task that has not reached its warmup yet.
+- (void)calibrateServerClockMaxAge:(NSTimeInterval)maxAge completion:(void (^ _Nullable)(void))completion;
 - (void)recordEvent:(NSString *)event details:(NSDictionary *)details;
 - (void)acceptSnapshot:(NSDictionary *)snapshot;
 - (void)clearSnapshot;

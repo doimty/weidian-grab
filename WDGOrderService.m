@@ -127,7 +127,7 @@ static BOOL WGSServiceABI(NSString *name,unsigned count,NSString **reason) {
     if (count==5) ok=ok && WGSArg(m,3,'@');
     char buf[256]={0};if (m) method_getArgumentType(m,count-1,buf,sizeof(buf));
     ok=ok && strcmp(WGSType(buf),"@?")==0;
-    if (reason) *reason=ok?nil:@"原生订单 Service 模型与回调 ABI 不匹配";
+    if (reason) *reason=ok?nil:@"当前微店版本的下单接口不匹配";
     return ok;
 }
 static id WGSConvertConfirmation(NSDictionary *json) {
@@ -261,7 +261,7 @@ static NSDictionary *WGSReadError(id error) {
     if (code) info[@"code"]=code;
     if (msg.length) info[@"msg"]=msg;
     info[@"transport"]=@(transport);
-    NSString *text=msg.length?msg:(transport?@"网络请求失败":@"接口返回失败");
+    NSString *text=msg.length?msg:(transport?@"网络请求失败":@"服务器返回失败");
     if (code) text=[NSString stringWithFormat:@"%@（%@）",text,code];
     info[@"text"]=text;
     return [info copy];
@@ -386,12 +386,12 @@ typedef NS_ENUM(NSInteger, WGSStage) {
 + (instancetype)preparePreheatRequest:(id)request sampleKey:(NSString *)key payType:(NSNumber *)type error:(NSError **)error {
     NSString *reason=nil;Class cls=NSClassFromString(@"VDTradeConfirmOrderRequestDO");
     if (!NSThread.isMainThread || ![self preheatReady:&reason] || ![self runtimeReady:&reason] || !cls || ![request isKindOfClass:cls] || !key.length) {
-        if (error) *error=WGSError(1,reason?:@"预热请求模型不完整");return nil;
+        if (error) *error=WGSError(1,reason?:@"订单请求信息不完整");return nil;
     }
-    if (!WGSRequestTuples(request)) {if(error)*error=WGSError(2,@"请求 items 必须是完整原生商品模型");return nil;}
+    if (!WGSRequestTuples(request)) {if(error)*error=WGSError(2,@"订单商品信息不完整");return nil;}
     Method setter=class_getInstanceMethod(object_getClass(request),@selector(setPayButtonType:));
     if (!WGSTyped(setter,3,'v') || !WGSArg(setter,2,'Q') || !WGSUnsigned(request,@"payButtonType")) {
-        if(error)*error=WGSError(3,@"支付字段 NSUInteger ABI 不匹配");return nil;
+        if(error)*error=WGSError(3,@"当前微店版本的支付参数不匹配");return nil;
     }
     if (type) {
         const char *t=WGSType(type.objCType);
@@ -400,7 +400,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
         }
     }
     NSData *baseline=WGSMemorySnapshot(request);
-    if (!baseline) {if(error)*error=WGSError(5,@"请求参数内存快照失败");return nil;}
+    if (!baseline) {if(error)*error=WGSError(5,@"保存订单参数失败");return nil;}
     WDGOrderService *s=[self new];s.requestModel=request;s.requestBaseline=baseline;
     s.sampleKey=key;s.payType=type;s.preheatMode=YES;s.preparedMonotonic=WGSMonotonic();
     s->_generation=++gGeneration;WDGServicePrepare(&s->_state,s->_generation);return s;
@@ -409,16 +409,16 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     WDGOrderService *s=[self preparePreheatRequest:request sampleKey:key payType:type error:error];
     if (!s) return nil;
     Class cls=NSClassFromString(@"VDTradeConfirmOrderDO");
-    if (!cls || ![confirmation isKindOfClass:cls] || !type) {if(error)*error=WGSError(6,@"确认模型或支付参数不完整");return nil;}
+    if (!cls || ![confirmation isKindOfClass:cls] || !type) {if(error)*error=WGSError(6,@"确认页或支付参数不完整");return nil;}
     NSData *baseline=WGSMemorySnapshot(confirmation);
-    if (!baseline) {if(error)*error=WGSError(7,@"确认模型内存快照失败");return nil;}
+    if (!baseline) {if(error)*error=WGSError(7,@"保存确认页参数失败");return nil;}
     // Page-bound submissions keep the tested single CreateOrder: no retry.
     s.preheatMode=NO;s.retryEnabled=NO;s.confirmationModel=confirmation;s.confirmationBaseline=baseline;return s;
 }
 - (BOOL)configureCartDueAt:(NSDate *)due maximumTotal:(NSDecimalNumber *)maximum error:(NSError **)error {
     NSTimeInterval delay=[due isKindOfClass:NSDate.class]?due.timeIntervalSinceNow:-1;
     if (!self.preheatMode || self.active || self.finished || !isfinite(delay) || delay<=0 || delay>43200 || ![maximum isKindOfClass:NSDecimalNumber.class] || [maximum isEqualToNumber:NSDecimalNumber.notANumber] || [maximum compare:NSDecimalNumber.zero]!=NSOrderedDescending) {
-        if(error)*error=WGSError(8,@"请设置未来十二小时内的时间与明确最高实付金额");return NO;
+        if(error)*error=WGSError(8,@"请设置 12 小时内的开抢时间和最高实付");return NO;
     }
     self.dueAt=due;self.maximumTotal=maximum;return YES;
 }
@@ -492,7 +492,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     NSUInteger pending=[self pendingCount];
     if (pending && ![state isEqual:@"apiSucceeded"]) {
         state=@"unknown";
-        message=[message stringByAppendingFormat:@"；仍有 %lu 路请求未返回，可能已生成订单，请核对微店订单列表",(unsigned long)pending];
+        message=[message stringByAppendingFormat:@"；还有 %lu 路请求未返回，可能已下单，请到微店订单列表核对",(unsigned long)pending];
     }
     self.finished=YES;self.active=NO;self.stage=WGSStageDone;self.terminalState=state;
     [self invalidateTimers];[self releaseModels];
@@ -513,15 +513,15 @@ typedef NS_ENUM(NSInteger, WGSStage) {
 - (BOOL)submitTask:(NSString *)taskID completion:(WDGOrderReply)completion error:(NSError **)error {
     NSString *reason=nil;
     if (!NSThread.isMainThread || !taskID.length || !completion || self.taskID.length || self.finished || ![self.class runtimeReady:&reason]) {
-        if(error)*error=WGSError(9,reason?:@"任务已使用或当前执行状态不可用");return NO;
+        if(error)*error=WGSError(9,reason?:@"这笔抢购已执行或当前不可用");return NO;
     }
-    if (self.preheatMode && (!self.dueAt || !self.maximumTotal)) {if(error)*error=WGSError(10,@"购物车任务尚未确认时间与最高金额");return NO;}
+    if (self.preheatMode && (!self.dueAt || !self.maximumTotal)) {if(error)*error=WGSError(10,@"尚未设置开抢时间和最高实付");return NO;}
     NSTimeInterval age=WGSMonotonic()-self.preparedMonotonic;
     if (!isfinite(age) || age<0 || age>(self.preheatMode?43200:600) || ![WGSMemorySnapshot(self.requestModel) isEqual:self.requestBaseline]) {
-        if(error)*error=WGSError(11,@"订单参数已变化或样本过期");return NO;
+        if(error)*error=WGSError(11,@"订单参数已变化或已过期");return NO;
     }
     if (self.preheatMode && NSDate.date.timeIntervalSince1970>[self windowEnd]) {
-        if(error)*error=WGSError(14,@"已超过重试窗口，未创建订单");return NO;
+        if(error)*error=WGSError(14,@"已超过重试窗口，未下单");return NO;
     }
     self.taskID=taskID;self.reply=[completion copy];self.active=YES;
     if (self.preheatMode) {self.stage=WGSStagePreheat;[self sendConfirm];}
@@ -536,7 +536,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     [self.stageTimer invalidate];self.stageTimer=nil;
     NSTimeInterval delay=self.dueAt.timeIntervalSinceNow;
     if (delay<=0) {[self dueReached:nil];return;}
-    if (self.stage==WGSStageReady) [self progress:@"waitingSale" message:@"确认数据已就绪，等待设定时刻直接创建订单"];
+    if (self.stage==WGSStageReady) [self progress:@"waitingSale" message:@"订单已确认，到点直接下单"];
     self.stageTimer=[self timerAfter:delay selector:@selector(dueReached:) info:nil];
 }
 - (void)dueReached:(NSTimer *)timer {
@@ -551,13 +551,13 @@ typedef NS_ENUM(NSInteger, WGSStage) {
 - (void)sendConfirm {
     if (!self.active || self.finished || self.confirmInFlight) return;
     [self.stageTimer invalidate];self.stageTimer=nil;
-    if (![WGSMemorySnapshot(self.requestModel) isEqual:self.requestBaseline]) {[self end:@"采集后参数已变化，未继续提交" state:@"failed"];return;}
+    if (![WGSMemorySnapshot(self.requestModel) isEqual:self.requestBaseline]) {[self end:@"订单参数已变化，未提交" state:@"failed"];return;}
     NSUInteger seq=++self.confirmSeq;self.confirmInFlight=YES;++self.confirmAttempts;++gConfirmCalls;
     if (!self.createStarted) {
-        NSString *message=[self duePassed]?[NSString stringWithFormat:@"到点确认中（第 %lu 次确认）%@",(unsigned long)self.confirmAttempts,[self remainingText]]:
-            (self.confirmAttempts>1?[NSString stringWithFormat:@"重新读取确认数据（第 %lu 次），尚未创建订单",(unsigned long)self.confirmAttempts]:@"只请求确认数据，尚未创建订单");
+        NSString *message=[self duePassed]?[NSString stringWithFormat:@"到点确认中（第 %lu 次）%@",(unsigned long)self.confirmAttempts,[self remainingText]]:
+            (self.confirmAttempts>1?[NSString stringWithFormat:@"重新确认订单（第 %lu 次），尚未下单",(unsigned long)self.confirmAttempts]:@"正在确认订单，尚未下单");
         [self progress:@"preheating" message:message];
-    } else [self progress:@"sending" message:[NSString stringWithFormat:@"重新确认订单数据后继续提交%@",[self remainingText]]];
+    } else [self progress:@"sending" message:[NSString stringWithFormat:@"重新确认订单后继续提交%@",[self remainingText]]];
     if (self.finished) return;
     self.confirmTimer=[self timerAfter:self.timing.confirmTimeout selector:@selector(confirmTimedOut:) info:@(seq)];
     __weak WDGOrderService *weakSelf=self;
@@ -566,7 +566,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     };
     @try {
         ((void(*)(id,SEL,id,id))objc_msgSend)(NSClassFromString(@"VDTradeConfOrderService"),NSSelectorFromString(gConfirmSelector),self.requestModel,[callback copy]);
-    } @catch (__unused NSException *e) { self.confirmInFlight=NO;[self end:@"确认接口调用异常，未创建订单" state:@"failed"]; }
+    } @catch (__unused NSException *e) { self.confirmInFlight=NO;[self end:@"确认订单出错，未下单" state:@"failed"]; }
 }
 - (void)confirmTimedOut:(NSTimer *)timer {
     if (timer!=self.confirmTimer) return;
@@ -574,7 +574,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     NSUInteger seq=[timer.userInfo unsignedIntegerValue];
     if (!self.active || self.finished || seq!=self.confirmSeq || seq<=self.confirmHandledSeq) return;
     self.confirmHandledSeq=seq;self.confirmInFlight=NO;
-    [self confirmFailed:[NSString stringWithFormat:@"确认接口 %.0f 秒未返回",self.timing.confirmTimeout] code:nil terminal:NO];
+    [self confirmFailed:[NSString stringWithFormat:@"确认订单 %.0f 秒未返回",self.timing.confirmTimeout] code:nil terminal:NO];
 }
 - (void)confirmReturned:(NSUInteger)seq ok:(BOOL)success payload:(id)payload error:(id)nativeError {
     // Each Confirm is handled once; a duplicate or a reply after its timeout is
@@ -588,18 +588,18 @@ typedef NS_ENUM(NSInteger, WGSStage) {
         [self confirmFailed:[@"确认失败：" stringByAppendingString:err[@"text"]] code:err[@"code"] terminal:terminal];
         return;
     }
-    if (![payload isKindOfClass:NSDictionary.class]) {[self end:@"确认响应结构未知，未创建订单" state:@"failed"];return;}
+    if (![payload isKindOfClass:NSDictionary.class]) {[self end:@"确认结果无法识别，未下单" state:@"failed"];return;}
     id model=WGSConvertConfirmation(payload);
-    if (!model) {[self end:@"确认模型转换失败，未创建订单" state:@"failed"];return;}
+    if (!model) {[self end:@"确认结果无法识别，未下单" state:@"failed"];return;}
     NSNumber *blocked=WGSBool(model,@"cannot_submit");
     if (!blocked) {[self end:@"确认数据缺少已验证的提交状态" state:@"failed"];return;}
     if (blocked.boolValue) {[self confirmBlocked];return;}
     NSArray *requested=WGSRequestTuples(self.requestModel),*confirmed=WGSConfirmationTuples(model);
-    if (!requested.count || ![requested isEqual:confirmed]) {[self end:@"确认的商品、规格或数量与选择不一致，未创建订单" state:@"failed"];return;}
+    if (!requested.count || ![requested isEqual:confirmed]) {[self end:@"确认的商品、规格或数量与所选不一致，未下单" state:@"failed"];return;}
     NSString *validation=[self validateConfirmedModel:model];
     if (validation) {[self end:validation state:@"failed"];return;}
     NSData *baseline=WGSMemorySnapshot(model);
-    if (!baseline) {[self end:@"确认参数快照失败，未创建订单" state:@"failed"];return;}
+    if (!baseline) {[self end:@"保存订单参数失败，未下单" state:@"failed"];return;}
     self.confirmationModel=model;self.confirmationBaseline=baseline;self.needRefresh=NO;
     if (self.stage==WGSStageWave || self.stage==WGSStageCooldown) return;
     if (![self duePassed]) {self.stage=WGSStageReady;[self scheduleDue];return;}
@@ -609,11 +609,11 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     self.confirmationModel=nil;self.confirmationBaseline=nil;
     if (![self duePassed]) {
         self.stage=WGSStagePreheat;
-        [self progress:@"waitingSale" message:@"当前未开放，到设定时刻再确认"];
+        [self progress:@"waitingSale" message:@"尚未开售，到点再确认"];
         [self scheduleDue];return;
     }
     self.stage=WGSStageNeedConfirm;
-    [self scheduleConfirmRetry:@"商品尚未开放提交"];
+    [self scheduleConfirmRetry:@"商品尚未开售"];
 }
 - (void)confirmFailed:(NSString *)text code:(NSNumber *)code terminal:(BOOL)terminal {
     self.lastErrorText=text;self.lastErrorCode=code;
@@ -633,7 +633,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
             [self progress:@"preheating" message:[NSString stringWithFormat:@"%@；到点再确认",text]];
             [self scheduleDue];return;
         }
-        [self progress:@"preheating" message:[NSString stringWithFormat:@"%@；%.1f 秒后重试，尚未创建订单",text,delay]];
+        [self progress:@"preheating" message:[NSString stringWithFormat:@"%@；%.1f 秒后重试，尚未下单",text,delay]];
         if (self.finished) return;
         self.stageTimer=[self timerAfter:delay selector:@selector(confirmRetryFired:) info:nil];
         return;
@@ -652,7 +652,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     [self sendConfirm];
 }
 - (NSString *)validateConfirmedModel:(id)model {
-    NSNumber *blocked=WGSBool(model,@"cannot_submit");if(!blocked || blocked.boolValue)return @"当前确认数据禁止提交";
+    NSNumber *blocked=WGSBool(model,@"cannot_submit");if(!blocked || blocked.boolValue)return @"确认页当前不允许提交";
     if ([WGSBool(model,@"need_add_address") boolValue]) return @"微店要求补充收件信息，本次停止";
     if (WGSGet(model,@"confSlideDO") && ![WGSBool(model,@"slideChecked") boolValue]) return @"微店要求完成页面验证，本次停止";
     // Native createOrderHelp: gates on getRealAgreementInfos, not the raw
@@ -662,20 +662,20 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     if (!agreements) return @"交易协议状态尚未识别，请在微店确认页核对";
     if (agreements.count && ![WGSBool(model,@"isAgreementChecked") boolValue]) return @"此订单有交易协议待确认，请在微店确认页查看";
     NSDecimalNumber *price=WGSAmount(WGSString(model,@"total_pay_price"));
-    if (!price) return @"确认金额格式未知，未创建订单";
-    if (self.preheatMode && [price compare:self.maximumTotal]==NSOrderedDescending) return @"确认金额超过设置的最高实付金额，未创建订单";
+    if (!price) return @"确认金额无法识别，未下单";
+    if (self.preheatMode && [price compare:self.maximumTotal]==NSOrderedDescending) return @"实付超过设置的最高实付，未下单";
     NSMutableArray *buttons=[NSMutableArray array];
     for (id option in WGSArray(model,@"pay_options")) {
         NSNumber *selected=WGSBool(option,@"selected"),*available=WGSBool(option,@"available");
-        if (!selected || !available) return @"支付状态 getter ABI 未验证";
+        if (!selected || !available) return @"支付方式状态读取失败";
         if (!selected.boolValue || !available.boolValue) continue;
         for (id button in WGSArray(option,@"buttons")) {
             NSNumber *type=WGSUnsigned(button,@"type");NSString *title=WGSString(button,@"name");
-            if (!type || !title.length) return @"支付按钮格式未知";
+            if (!type || !title.length) return @"支付方式无法识别";
             if (!self.payType || [self.payType isEqualToNumber:type]) [buttons addObject:type];
         }
     }
-    if (buttons.count!=1) return @"服务端未提供唯一匹配的可用支付按钮，本次停止";
+    if (buttons.count!=1) return @"确认页没有唯一可用的支付方式，本次停止";
     self.payType=buttons.firstObject;return nil;
 }
 
@@ -685,19 +685,19 @@ typedef NS_ENUM(NSInteger, WGSStage) {
 - (void)fireWave {
     [self.stageTimer invalidate];self.stageTimer=nil;
     if (!self.active || self.finished || self.successSeen) return;
-    if (self.createStarted && ![self retryActive]) {[self end:[NSString stringWithFormat:@"%@；未开启自动重试",self.lastErrorText?:@"创建未成功"] state:@"failed"];return;}
+    if (self.createStarted && ![self retryActive]) {[self end:[NSString stringWithFormat:@"%@；未开启自动重试",self.lastErrorText?:@"下单未成功"] state:@"failed"];return;}
     if (self.preheatMode && NSDate.date.timeIntervalSince1970>[self windowEnd]) {[self endWindow];return;}
     NSUInteger laneCount=MIN(MAX(self.concurrentLanes,(NSUInteger)1),(NSUInteger)4);
     if (self.createCalls+laneCount>self.timing.maxCreateCalls) {
-        [self end:[NSString stringWithFormat:@"已达 %lu 次创建请求安全上限，停止重试；最后错误：%@",(unsigned long)self.timing.maxCreateCalls,self.lastErrorText?:@"无"] state:@"failed"];return;
+        [self end:[NSString stringWithFormat:@"已达 %lu 次请求上限，停止重试；最后错误：%@",(unsigned long)self.timing.maxCreateCalls,self.lastErrorText?:@"无"] state:@"failed"];return;
     }
     if (!self.confirmationModel) {self.stage=WGSStageNeedConfirm;if(!self.confirmInFlight)[self sendConfirm];return;}
     if (![WGSMemorySnapshot(self.requestModel) isEqual:self.requestBaseline] || ![WGSMemorySnapshot(self.confirmationModel) isEqual:self.confirmationBaseline]) {
-        [self end:@"确认后参数已变化，未继续创建订单" state:@"failed"];return;
+        [self end:@"确认后订单参数已变化，未下单" state:@"failed"];return;
     }
     NSString *validation=[self validateConfirmedModel:self.confirmationModel];
     if (validation) {[self end:validation state:@"failed"];return;}
-    if (!self.createStarted && !WDGServiceDispatch(&_state,_generation)) {[self end:@"任务已消费，不重复创建订单" state:@"failed"];return;}
+    if (!self.createStarted && !WDGServiceDispatch(&_state,_generation)) {[self end:@"这笔抢购已执行过，不重复下单" state:@"failed"];return;}
     NSMutableArray<WDGServiceLane *> *wave=[NSMutableArray array];
     NSUInteger waveNumber=self.currentWave+1;
     for (NSUInteger i=0;i<laneCount;++i) {
@@ -706,7 +706,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
         id request=WGSCloneRequest(self.requestModel);
         id confirmation=WGSCloneConfirmation(self.confirmationModel);
         if (!request || !confirmation || !WGSSetUnsigned(request,@"setPayButtonType:",self.payType.unsignedIntegerValue)) {
-            [self end:self.createStarted?@"重发参数复制失败，停止继续创建订单":@"参数复制失败，未创建订单" state:@"failed"];return;
+            [self end:self.createStarted?@"重试参数准备失败，停止重试":@"订单参数准备失败，未下单" state:@"failed"];return;
         }
         WDGServiceLane *lane=[WDGServiceLane new];lane.request=request;lane.confirmation=confirmation;lane.wave=waveNumber;
         [wave addObject:lane];
@@ -714,7 +714,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     self.createStarted=YES;self.currentWave=waveNumber;self.stage=WGSStageWave;
     self.createCalls+=wave.count;gCreateCalls+=wave.count;
     [self.lanes addObjectsFromArray:wave];
-    NSString *message=waveNumber==1?(wave.count>1?[NSString stringWithFormat:@"%lu 路请求已发出，可能生成重复订单",(unsigned long)wave.count]:@"已发出创建请求，等待真实响应"):
+    NSString *message=waveNumber==1?(wave.count>1?[NSString stringWithFormat:@"%lu 路已同时提交，可能多单",(unsigned long)wave.count]:@"已提交，等待结果"):
         [NSString stringWithFormat:@"第 %lu 次提交已发出%@%@",(unsigned long)waveNumber,self.lastErrorText.length?[@"（上次：" stringByAppendingFormat:@"%@）",self.lastErrorText]:@"",[self remainingText]];
     [self progress:@"sending" message:message];
     if (self.finished) return;
@@ -729,7 +729,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
         } @catch (__unused NSException *e) {
             WDGServiceTimeout(&_state,_generation);
             lane.settled=YES;lane.outcome=@"unknown";
-            [self end:@"创建接口调用异常，停止重试" state:@"failed"];return;
+            [self end:@"提交订单出错，停止重试" state:@"failed"];return;
         }
         if (self.finished) return;
     }
@@ -747,13 +747,13 @@ typedef NS_ENUM(NSInteger, WGSStage) {
         if (self.successSeen) return;
         self.successSeen=YES;
         if (self.finished) {
-            [self emitLateFinal:@"apiSucceeded" message:[NSString stringWithFormat:@"迟到结果：第 %lu 次提交创建接口返回成功；共发出 %lu 次创建请求，可能有多笔订单，请以微店订单列表为准",(unsigned long)lane.wave,(unsigned long)self.createCalls]];
+            [self emitLateFinal:@"apiSucceeded" message:[NSString stringWithFormat:@"迟到结果：第 %lu 次提交下单成功；共发出 %lu 次下单请求，可能有多笔订单，请以微店订单列表为准",(unsigned long)lane.wave,(unsigned long)self.createCalls]];
             return;
         }
         NSUInteger pending=[self pendingCount];
-        NSMutableString *message=[NSMutableString stringWithFormat:@"第 %lu 次提交：创建接口返回成功",(unsigned long)lane.wave];
-        if (pending) [message appendFormat:@"；另有 %lu 路请求仍在途，可能产生额外订单",(unsigned long)pending];
-        if (self.createCalls>1) [message appendFormat:@"；共发出 %lu 次创建请求，请以微店订单列表为准",(unsigned long)self.createCalls];
+        NSMutableString *message=[NSMutableString stringWithFormat:@"第 %lu 次提交：下单成功",(unsigned long)lane.wave];
+        if (pending) [message appendFormat:@"；另有 %lu 路请求仍在途，可能多出订单",(unsigned long)pending];
+        if (self.createCalls>1) [message appendFormat:@"；共发出 %lu 次下单请求，请以微店订单列表为准",(unsigned long)self.createCalls];
         [self end:message state:@"apiSucceeded"];
         return;
     }
@@ -786,7 +786,7 @@ typedef NS_ENUM(NSInteger, WGSStage) {
 - (void)waveFailed {
     [self.waveTimer invalidate];self.waveTimer=nil;
     ++self.consecutiveFailures;
-    if (![self retryActive]) {[self end:[NSString stringWithFormat:@"%@；未开启自动重试",self.lastErrorText?:@"创建未成功"] state:@"failed"];return;}
+    if (![self retryActive]) {[self end:[NSString stringWithFormat:@"%@；未开启自动重试",self.lastErrorText?:@"下单未成功"] state:@"failed"];return;}
     if (self.timing.refreshEvery && self.consecutiveFailures%self.timing.refreshEvery==0) self.needRefresh=YES;
     NSTimeInterval delay=self.timing.createInterval+(self.timing.jitter>0?self.timing.jitter*(double)arc4random_uniform(1001)/1000.0:0);
     if (NSDate.date.timeIntervalSince1970+delay>[self windowEnd]) {[self endWindow];return;}
@@ -805,13 +805,13 @@ typedef NS_ENUM(NSInteger, WGSStage) {
 - (void)endWindow {
     NSString *window=[self retryActive]?[NSString stringWithFormat:@"%.0f 秒",self.retryWindow]:@"到点宽限";
     if (!self.createStarted) {
-        [self end:[NSString stringWithFormat:@"重试窗口（%@）结束：未拿到可提交的确认数据，未创建订单；最后：%@",window,self.lastErrorText?:@"无"] state:@"failed"];return;
+        [self end:[NSString stringWithFormat:@"重试窗口（%@）结束：订单始终未能确认，未下单；最后：%@",window,self.lastErrorText?:@"无"] state:@"failed"];return;
     }
     [self end:[NSString stringWithFormat:@"重试窗口（%@）结束：共提交 %lu 次（%lu 个请求）未成功；最后：%@",window,(unsigned long)self.currentWave,(unsigned long)self.createCalls,self.lastErrorText?:@"无"] state:@"failed"];
 }
 - (BOOL)cancelBeforeCreate {
     if (self.createStarted) return NO;
-    WDGServiceCancelBeforeDispatch(&_state);[self end:@"用户或系统取消，未创建订单" state:@"cancelled"];return YES;
+    WDGServiceCancelBeforeDispatch(&_state);[self end:@"已取消，未下单" state:@"cancelled"];return YES;
 }
 - (void)stopRetrying:(NSString *)reason {
     if (self.finished) return;
@@ -822,8 +822,8 @@ typedef NS_ENUM(NSInteger, WGSStage) {
     if (![self.taskID isEqual:taskID] || self.finished) return;
     if (self.createStarted) {
         WDGServiceTimeout(&_state,_generation);
-        [self end:[NSString stringWithFormat:@"等待创建结果超时（共提交 %lu 次）",(unsigned long)self.currentWave] state:@"failed"];
-    } else [self end:@"确认数据等待超时，未创建订单" state:@"failed"];
+        [self end:[NSString stringWithFormat:@"等待下单结果超时（共提交 %lu 次）",(unsigned long)self.currentWave] state:@"failed"];
+    } else [self end:@"确认订单超时，未下单" state:@"failed"];
 }
 - (NSDictionary *)retryStatus {
     NSMutableDictionary *r=[NSMutableDictionary dictionary];[self fillAggregateCounters:r];

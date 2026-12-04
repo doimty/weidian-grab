@@ -297,8 +297,8 @@ static NSArray<NSDictionary *> *WDGPayOptions(id confirmation, BOOL *complete, N
         if (!available || !selected) {
             *complete = NO;
             if (reason && !*reason) *reason = !available ?
-                @"付款选项 available getter 缺失、异常或非 BOOL(B) ABI" :
-                @"付款选项 selected getter 缺失、异常或非 BOOL(B) ABI";
+                @"支付方式状态读取失败（available）" :
+                @"支付方式状态读取失败（selected）";
             continue;
         }
         if (!available.boolValue || !selected.boolValue) continue;
@@ -358,9 +358,9 @@ static WDGObserverBuild *WDGBuild(id viewModel, id page, NSString *kind) {
                                       @"items": correlated ? confirmationRows : requestRows,
                                       @"payOptions": @[]} mutableCopy];
     NSString *reason = @"";
-    if (!requestComplete) reason = @"请求商品模型或字段尚未完整";
-    else if (!knownConfirmation) reason = @"等待同一 ViewModel 的确认模型";
-    else if (!correlated) reason = @"同一 ViewModel 的请求与确认商品尚未匹配";
+    if (!requestComplete) reason = @"订单商品信息尚未完整";
+    else if (!knownConfirmation) reason = @"等待确认页数据";
+    else if (!correlated) reason = @"请求与确认页的商品尚未匹配";
     if (correlated) {
         NSNumber *blocked = WDGReadBool(confirmation, @"cannot_submit");
         NSString *total = WDGDisplayText(WDGReadString(confirmation, @"total_pay_price"));
@@ -373,19 +373,19 @@ static WDGObserverBuild *WDGBuild(id viewModel, id page, NSString *kind) {
         NSMutableSet *types = [NSMutableSet set];
         for (NSDictionary *option in options) [types addObject:option[@"type"]];
         build.allowedPayTypes = [types copy];
-        if (!blocked) reason = @"提交状态 getter 未通过 BOOL ABI 校验";
-        else if (blocked.boolValue) reason = @"页面当前禁止提交";
-        else if (!total.length) reason = @"确认总价尚未完整";
-        else if (!optionsComplete) reason = optionsReason ?: @"当前付款按钮模型或 ABI 尚未完整";
+        if (!blocked) reason = @"提交状态读取失败";
+        else if (blocked.boolValue) reason = @"确认页当前不允许提交";
+        else if (!total.length) reason = @"确认页金额尚未加载";
+        else if (!optionsComplete) reason = optionsReason ?: @"支付方式信息尚未完整";
         // is_valid/is_select on confirmation rows are diagnostic-only: both
         // are default false on a live valid confirmation page in this version.
         // Root cannot_submit, exact list equality and native UI keep authority.
         if ([kind isEqualToString:@"quick"] && !WDGQuickSelectionMatches(page, requestKeys))
-            reason = @"快捷页当前 SKU 与 ViewModel 请求尚未匹配";
+            reason = @"快捷下单页的规格与请求尚未匹配";
     }
     build.payload = [payload copy];
     build.fingerprint = WDGHashJSON(payload);
-    build.readinessReason = build.fingerprint ? reason : @"摘要编码失败";
+    build.readinessReason = build.fingerprint ? reason : @"订单摘要生成失败";
     return build;
 }
 
@@ -683,7 +683,7 @@ NSDictionary *WDGObserverDiagnostics(void) {
                    @"observationCount": @(WDGObservationCount), @"lastObservation": WDGLastObservation ?: @"none",
                    @"pageKind": candidate.pageKind ?: @"none", @"sampleKey": candidate.sampleKey ?: @"",
                    @"stage": candidate.snapshot[@"stage"] ?: @"none",
-                   @"candidateReason": candidate.readinessReason ?: @"尚未采到页面样本",
+                   @"candidateReason": candidate.readinessReason ?: @"尚未读取到确认页",
                    @"capturedAt": @(candidate.capturedAt), @"nativeDispatchCount": @(WDGDispatchCount),
                    @"lastConsumedTaskID": WDGLastConsumedTaskID ?: @""};
     });
@@ -702,23 +702,23 @@ static BOOL WDGInterfaceReady(NSString *sampleKey, NSNumber *payType, NSString *
                               id *requestOut, id *confirmationOut, NSNumber **normalizedOut) {
 #define WDG_NOT_READY(message) do { if (reason) *reason = (message); return NO; } while (0)
     WDGEnsureState();
-    if (!WDGInstalled) WDG_NOT_READY(@"观察器尚未安装");
+    if (!WDGInstalled) WDG_NOT_READY(@"助手尚未就绪");
     WDGObserverCandidate *candidate=WDGPublishedCandidate;
-    if (!sampleKey.length || ![candidate.sampleKey isEqualToString:sampleKey]) WDG_NOT_READY(@"缺少当前样本或样本已变化");
+    if (!sampleKey.length || ![candidate.sampleKey isEqualToString:sampleKey]) WDG_NOT_READY(@"确认页数据缺失或已变化");
     if (UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) WDG_NOT_READY(@"请在微店前台打开订单确认页");
     id page=candidate.boundPage,vm=candidate.viewModel;
     // Visible page is needed only while collecting/confirming the template.
     // The eventual network Service invocation holds no page or controller.
-    if (!page || !vm || !WDGPageVisible(page,candidate.pageKind) || !WDGMatchesPage(page,vm,candidate.pageKind)) WDG_NOT_READY(@"请先在确认页采集完整接口参数");
+    if (!page || !vm || !WDGPageVisible(page,candidate.pageKind) || !WDGMatchesPage(page,vm,candidate.pageKind)) WDG_NOT_READY(@"请先打开订单确认页");
     NSTimeInterval age=NSProcessInfo.processInfo.systemUptime-candidate.capturedUptime;
-    if(age<0||age>WDGMaximumSampleAge) WDG_NOT_READY(@"采集样本超过十分钟，请刷新确认数据");
+    if(age<0||age>WDGMaximumSampleAge) WDG_NOT_READY(@"确认页数据已超过 10 分钟，请刷新确认页");
     WDGObserverBuild *live=WDGBuild(vm,page,candidate.pageKind);
-    if(live.requestModel!=candidate.publishedRequest||live.confirmationModel!=candidate.publishedConfirmation||![live.fingerprint isEqualToString:candidate.fingerprint]) WDG_NOT_READY(@"采集后商品、金额或参数已变化");
+    if(live.requestModel!=candidate.publishedRequest||live.confirmationModel!=candidate.publishedConfirmation||![live.fingerprint isEqualToString:candidate.fingerprint]) WDG_NOT_READY(@"商品、金额或订单参数已变化");
     if(live.readinessReason.length) WDG_NOT_READY(live.readinessReason);
     NSNumber *normalized=WDGNormalizePayType(payType);
-    if(!normalized||![live.allowedPayTypes containsObject:normalized]) WDG_NOT_READY(@"请选择当前确认数据中的支付参数");
+    if(!normalized||![live.allowedPayTypes containsObject:normalized]) WDG_NOT_READY(@"请选择确认页上的支付方式");
     NSString *apiReason=nil;
-    if(![WDGOrderService runtimeReady:&apiReason]) WDG_NOT_READY(apiReason?:@"接口 Service 未就绪");
+    if(![WDGOrderService runtimeReady:&apiReason]) WDG_NOT_READY(apiReason?:@"下单接口未就绪");
     if(requestOut)*requestOut=live.requestModel;
     if(confirmationOut)*confirmationOut=live.confirmationModel;
     if(normalizedOut)*normalizedOut=normalized;
@@ -729,7 +729,7 @@ static BOOL WDGInterfaceReady(NSString *sampleKey, NSNumber *payType, NSString *
 
 BOOL WDGInterfaceTargetReady(NSString *sampleKey, NSNumber *payType, NSString **reason) {
     __block BOOL ok=NO; __block NSString *r=nil;
-    WDGOnMainSync(^{@try{ok=WDGInterfaceReady(sampleKey,payType,&r,NULL,NULL,NULL);}@catch(__unused NSException *e){r=@"接口采集检查异常";}});
+    WDGOnMainSync(^{@try{ok=WDGInterfaceReady(sampleKey,payType,&r,NULL,NULL,NULL);}@catch(__unused NSException *e){r=@"检查订单参数出错";}});
     if(reason)*reason=r;return ok;
 }
 
@@ -739,10 +739,10 @@ WDGOrderService *WDGPrepareObservedInterface(NSString *sampleKey, NSNumber *payT
         @try{
             id request=nil,confirmation=nil;NSNumber *normalized=nil;NSString *reason=nil;
             if(!WDGInterfaceReady(sampleKey,payType,&reason,&request,&confirmation,&normalized)){
-                failure=[NSError errorWithDomain:@"WeidianGrab.Interface" code:1 userInfo:@{NSLocalizedDescriptionKey:reason?:@"采集参数未就绪"}];return;
+                failure=[NSError errorWithDomain:@"WeidianGrab.Interface" code:1 userInfo:@{NSLocalizedDescriptionKey:reason?:@"订单参数未就绪"}];return;
             }
             service=[WDGOrderService prepareRequest:request confirmation:confirmation sampleKey:sampleKey payType:normalized error:&failure];
-        }@catch(__unused NSException *e){failure=[NSError errorWithDomain:@"WeidianGrab.Interface" code:2 userInfo:@{NSLocalizedDescriptionKey:@"接口参数绑定异常"}];}
+        }@catch(__unused NSException *e){failure=[NSError errorWithDomain:@"WeidianGrab.Interface" code:2 userInfo:@{NSLocalizedDescriptionKey:@"订单参数绑定出错"}];}
     });
     if(error)*error=failure;return service;
 }

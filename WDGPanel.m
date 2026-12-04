@@ -4,18 +4,20 @@
 #import "WDGClock.h"
 #import <math.h>
 
+// 8pt grid: paddings, gaps and control heights are multiples of 4/8.
 static const CGFloat kWDGCardRadius=22;
-static const CGFloat kWDGPadding=18;
-static const CGFloat kWDGSectionGap=10;
-static const CGFloat kWDGRowPadding=11;
+static const CGFloat kWDGPadding=16;
+static const CGFloat kWDGSectionGap=8;
+static const CGFloat kWDGRowPadding=12;
 static const CGFloat kWDGRowMinHeight=48;
 static const CGFloat kWDGIconSide=20;
 static const CGFloat kWDGHairlineHeight=0.5;
-static const CGFloat kWDGButtonHeight=46;
+static const CGFloat kWDGButtonHeight=48;
 static const CGFloat kWDGButtonRadius=14;
+static const CGFloat kWDGGroupRadius=12;
 static const CGFloat kWDGCardMaxHeightRatio=0.72;
-static const CGFloat kWDGFooterHitHeight=44;
-static const CGFloat kWDGScrollFooterGap=12;
+static const CGFloat kWDGFooterHitHeight=24;
+static const CGFloat kWDGScrollFooterGap=16;
 static const CGFloat kWDGCardMaxWidth=376;
 static const CGFloat kWDGCardScreenMargin=32;
 static const CGFloat kWDGOverlayScrimAlpha=0.32;
@@ -154,13 +156,54 @@ static NSDictionary *WDGSheetRow(NSString *label,NSString *value,BOOL mono) {ret
 }
 @end
 
+// Inset grouped box used by sheets and menus: a rounded fill that reads as a
+// grouped list section on the glass card in both light and dark mode.
+static UIView *WDGGroupBox(void) {
+    UIView *v=[UIView new];v.translatesAutoresizingMaskIntoConstraints=NO;
+    v.backgroundColor=UIColor.tertiarySystemFillColor;
+    v.layer.cornerRadius=kWDGGroupRadius;v.layer.cornerCurve=kCACornerCurveContinuous;v.clipsToBounds=YES;
+    return v;
+}
+// Small caption above or below a group, inset to the group's text column.
+static UIView *WDGGroupCaption(NSString *text,BOOL warning) {
+    UIView *box=[UIView new];box.translatesAutoresizingMaskIntoConstraints=NO;
+    UILabel *l=[UILabel new];l.translatesAutoresizingMaskIntoConstraints=NO;l.numberOfLines=0;
+    l.font=[UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    l.textColor=warning?UIColor.systemOrangeColor:UIColor.secondaryLabelColor;l.text=text;[box addSubview:l];
+    [NSLayoutConstraint activateConstraints:@[
+        [l.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:12],
+        [l.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-12],
+        [l.topAnchor constraintEqualToAnchor:box.topAnchor],
+        [l.bottomAnchor constraintEqualToAnchor:box.bottomAnchor]]];
+    return box;
+}
+// One button style per role: filled accent = the commit action, filled red =
+// a destructive commit, plain = cancel/back.
+static UIButton *WDGFilledButton(NSString *title,UIColor *fill) {
+    UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];b.translatesAutoresizingMaskIntoConstraints=NO;
+    b.backgroundColor=fill;b.layer.cornerRadius=kWDGButtonRadius;b.layer.cornerCurve=kCACornerCurveContinuous;b.clipsToBounds=YES;
+    [b setTitle:title forState:UIControlStateNormal];[b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];b.titleLabel.adjustsFontSizeToFitWidth=YES;b.titleLabel.minimumScaleFactor=0.8;
+    [b.heightAnchor constraintEqualToConstant:kWDGButtonHeight].active=YES;
+    return b;
+}
+static UIButton *WDGPlainButton(NSString *title) {
+    UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];b.translatesAutoresizingMaskIntoConstraints=NO;
+    b.tintColor=UIColor.secondaryLabelColor;[b setTitle:title forState:UIControlStateNormal];
+    b.titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+    [b.heightAnchor constraintEqualToConstant:44].active=YES;
+    return b;
+}
+
 @interface WDGSheetController : NSObject {
     UIView *_contentView;
 }
 @property(nonatomic,copy) NSString *sheetTitle;
+@property(nonatomic,copy) NSString *symbolName;
 @property(nonatomic,copy) NSArray<NSDictionary *> *sheetRows;
 @property(nonatomic,copy) NSString *sheetFootnote;
 @property(nonatomic,assign) BOOL footnoteWarning;
+@property(nonatomic,assign) BOOL primaryDestructive;
 @property(nonatomic,copy) NSString *primaryTitle;
 @property(nonatomic,copy) NSString *secondaryTitle;
 @property(nonatomic,copy) WDGSheetBlock primaryAction;
@@ -192,42 +235,59 @@ static NSDictionary *WDGSheetRow(NSString *label,NSString *value,BOOL mono) {ret
     [NSLayoutConstraint activateConstraints:@[
         [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:kWDGPadding],
         [scroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-kWDGPadding],
-        [scroll.topAnchor constraintEqualToAnchor:root.topAnchor constant:kWDGPadding],
-        [scroll.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-kWDGPadding],
+        [scroll.topAnchor constraintEqualToAnchor:root.topAnchor constant:kWDGPadding+8],
+        [scroll.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-8],
         fitsContent]];
-    UIStackView *stack=[UIStackView new];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=12;stack.translatesAutoresizingMaskIntoConstraints=NO;[scroll addSubview:stack];
+    UIStackView *stack=[UIStackView new];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=8;stack.translatesAutoresizingMaskIntoConstraints=NO;[scroll addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
         [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
         [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
         [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
         [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor]]];
-    UILabel *title=[UILabel new];title.translatesAutoresizingMaskIntoConstraints=NO;title.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];title.textColor=UIColor.labelColor;title.numberOfLines=0;title.text=self.sheetTitle;
-    [stack addArrangedSubview:title];[stack setCustomSpacing:14 afterView:title];
+    if(self.symbolName.length){
+        UIImageSymbolConfiguration *config=[UIImageSymbolConfiguration configurationWithPointSize:28 weight:UIImageSymbolWeightSemibold];
+        UIImageView *icon=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:self.symbolName withConfiguration:config]];
+        icon.translatesAutoresizingMaskIntoConstraints=NO;icon.contentMode=UIViewContentModeCenter;icon.userInteractionEnabled=NO;
+        icon.tintColor=self.primaryDestructive?UIColor.systemRedColor:(self.footnoteWarning?UIColor.systemOrangeColor:WDGSheetAccent());
+        icon.tintAdjustmentMode=UIViewTintAdjustmentModeNormal;
+        [icon.heightAnchor constraintEqualToConstant:32].active=YES;
+        [stack addArrangedSubview:icon];[stack setCustomSpacing:8 afterView:icon];
+    }
+    UILabel *title=[UILabel new];title.translatesAutoresizingMaskIntoConstraints=NO;title.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];title.textColor=UIColor.labelColor;title.numberOfLines=0;title.textAlignment=NSTextAlignmentCenter;title.text=self.sheetTitle;
+    title.accessibilityTraits=UIAccessibilityTraitHeader;
+    [stack addArrangedSubview:title];[stack setCustomSpacing:16 afterView:title];
     if(self.sheetRows.count){
         NSMutableArray<UIView *> *views=[NSMutableArray array];
         [self.sheetRows enumerateObjectsUsingBlock:^(NSDictionary *row,NSUInteger index,__unused BOOL *stop){if(index>0)[views addObject:[self separatorLine]];[views addObject:[self rowView:row]];}];
         UIStackView *rows=[[UIStackView alloc] initWithArrangedSubviews:views];rows.axis=UILayoutConstraintAxisVertical;rows.spacing=0;rows.translatesAutoresizingMaskIntoConstraints=NO;
-        [stack addArrangedSubview:rows];[stack setCustomSpacing:14 afterView:rows];
+        UIView *group=WDGGroupBox();[group addSubview:rows];
+        [NSLayoutConstraint activateConstraints:@[
+            [rows.leadingAnchor constraintEqualToAnchor:group.leadingAnchor constant:12],
+            [rows.trailingAnchor constraintEqualToAnchor:group.trailingAnchor constant:-12],
+            [rows.topAnchor constraintEqualToAnchor:group.topAnchor],
+            [rows.bottomAnchor constraintEqualToAnchor:group.bottomAnchor]]];
+        [stack addArrangedSubview:group];[stack setCustomSpacing:12 afterView:group];
     }
     if(self.sheetFootnote.length){
-        UILabel *note=[UILabel new];note.translatesAutoresizingMaskIntoConstraints=NO;note.font=[UIFont systemFontOfSize:12 weight:UIFontWeightRegular];note.numberOfLines=0;note.text=self.sheetFootnote;
-        note.textColor=self.footnoteWarning?UIColor.systemOrangeColor:UIColor.secondaryLabelColor;
-        [stack addArrangedSubview:note];[stack setCustomSpacing:16 afterView:note];
+        UILabel *note=[UILabel new];note.translatesAutoresizingMaskIntoConstraints=NO;note.font=[UIFont systemFontOfSize:13 weight:UIFontWeightRegular];note.numberOfLines=0;
+        NSMutableParagraphStyle *para=[NSMutableParagraphStyle new];para.lineSpacing=3;para.paragraphSpacing=4;
+        note.attributedText=[[NSAttributedString alloc] initWithString:self.sheetFootnote attributes:@{NSFontAttributeName:note.font,NSForegroundColorAttributeName:UIColor.secondaryLabelColor,NSParagraphStyleAttributeName:para}];
+        UIView *box=[UIView new];box.translatesAutoresizingMaskIntoConstraints=NO;[box addSubview:note];
+        [NSLayoutConstraint activateConstraints:@[
+            [note.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:4],
+            [note.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-4],
+            [note.topAnchor constraintEqualToAnchor:box.topAnchor],
+            [note.bottomAnchor constraintEqualToAnchor:box.bottomAnchor]]];
+        [stack addArrangedSubview:box];[stack setCustomSpacing:16 afterView:box];
     }
     if(self.primaryTitle.length){
-        UIButton *primary=[UIButton buttonWithType:UIButtonTypeSystem];primary.translatesAutoresizingMaskIntoConstraints=NO;
-        primary.backgroundColor=WDGSheetAccent();primary.layer.cornerRadius=kWDGButtonRadius;primary.layer.cornerCurve=kCACornerCurveContinuous;primary.clipsToBounds=YES;
-        [primary setTitle:self.primaryTitle forState:UIControlStateNormal];[primary setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        primary.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-        [primary.heightAnchor constraintEqualToConstant:kWDGButtonHeight].active=YES;
+        UIButton *primary=WDGFilledButton(self.primaryTitle,self.primaryDestructive?UIColor.systemRedColor:WDGSheetAccent());
         [primary addTarget:self action:@selector(tapPrimary) forControlEvents:UIControlEventTouchUpInside];primary.accessibilityIdentifier=@"WDG.SheetPrimary";
         [stack addArrangedSubview:primary];[stack setCustomSpacing:4 afterView:primary];
     }
     if(self.secondaryTitle.length){
-        UIButton *secondary=[UIButton buttonWithType:UIButtonTypeSystem];secondary.translatesAutoresizingMaskIntoConstraints=NO;secondary.tintColor=UIColor.secondaryLabelColor;
-        [secondary setTitle:self.secondaryTitle forState:UIControlStateNormal];secondary.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
-        [secondary.heightAnchor constraintEqualToConstant:40].active=YES;
+        UIButton *secondary=WDGPlainButton(self.secondaryTitle);
         [secondary addTarget:self action:@selector(tapSecondary) forControlEvents:UIControlEventTouchUpInside];secondary.accessibilityIdentifier=@"WDG.SheetSecondary";
         [stack addArrangedSubview:secondary];
     }
@@ -239,14 +299,15 @@ static NSDictionary *WDGSheetRow(NSString *label,NSString *value,BOOL mono) {ret
 }
 - (UIView *)rowView:(NSDictionary *)row {
     UIView *box=[UIView new];box.translatesAutoresizingMaskIntoConstraints=NO;
-    UILabel *left=[UILabel new];left.translatesAutoresizingMaskIntoConstraints=NO;left.font=[UIFont systemFontOfSize:13 weight:UIFontWeightRegular];left.textColor=UIColor.secondaryLabelColor;left.text=row[@"label"];left.numberOfLines=1;
+    UILabel *left=[UILabel new];left.translatesAutoresizingMaskIntoConstraints=NO;left.font=[UIFont systemFontOfSize:15 weight:UIFontWeightRegular];left.textColor=UIColor.secondaryLabelColor;left.text=row[@"label"];left.numberOfLines=1;
     [left setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     UILabel *right=[UILabel new];right.translatesAutoresizingMaskIntoConstraints=NO;
-    right.font=[row[@"mono"] boolValue]?[UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold]:[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    right.font=[row[@"mono"] boolValue]?[UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold]:[UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
     right.textColor=UIColor.labelColor;right.text=row[@"value"];right.numberOfLines=1;right.textAlignment=NSTextAlignmentRight;
     right.lineBreakMode=[row[@"middle"] boolValue]?NSLineBreakByTruncatingMiddle:NSLineBreakByTruncatingTail;
     [right setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [box addSubview:left];[box addSubview:right];
+    box.isAccessibilityElement=YES;box.accessibilityLabel=[NSString stringWithFormat:@"%@，%@",row[@"label"]?:@"",row[@"value"]?:@""];
     [NSLayoutConstraint activateConstraints:@[
         [left.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
         [left.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
@@ -268,9 +329,8 @@ static NSDictionary *WDGSheetRow(NSString *label,NSString *value,BOOL mono) {ret
 }
 @end
 
-static const CGFloat kWDGMenuRowHeight=52;
+static const CGFloat kWDGMenuRowHeight=48;
 static const CGFloat kWDGMenuCheckSide=16;
-static const CGFloat kWDGMenuCancelGap=8;
 
 @interface WDGSwitch : UISwitch
 @property(nonatomic,copy) void (^onToggle)(BOOL on);
@@ -293,6 +353,12 @@ static const CGFloat kWDGMenuCancelGap=8;
 @property(nonatomic,assign) BOOL isSwitch;
 @property(nonatomic,assign) BOOL showsChevron;
 @property(nonatomic,assign) BOOL switchOn;
+@property(nonatomic,copy) NSString *symbol;
+@property(nonatomic,copy) NSString *value;
+@property(nonatomic,copy) NSString *section;
+@property(nonatomic,copy) NSString *footer;
+@property(nonatomic,copy) NSString *identifier;
+@property(nonatomic,weak) UIControl *rowView;
 @property(nonatomic,copy) WDGSheetBlock action;
 @property(nonatomic,copy) void (^switchHandler)(BOOL on);
 + (instancetype)itemWithTitle:(NSString *)title checked:(BOOL)checked destructive:(BOOL)destructive action:(WDGSheetBlock)action;
@@ -320,10 +386,10 @@ static const CGFloat kWDGMenuCancelGap=8;
 @property(nonatomic,strong) UILabel *statusLabel;
 @property(nonatomic,strong) UILabel *statusDetail;
 @property(nonatomic,strong) UILabel *versionLabel;
-@property(nonatomic,strong) UIButton *exportLink;
 @property(nonatomic,strong) UIView *statusDot;
 @property(nonatomic,strong) UILabel *lanesBadge;
 @property(nonatomic,strong) UILabel *clockDetail;
+@property(nonatomic,strong) UILabel *settingsDetail;
 @property(nonatomic,strong) UIDatePicker *datePicker;
 @property(nonatomic,strong) UIControl *timeButton;
 @property(nonatomic,strong) UILabel *timeValue;
@@ -340,6 +406,8 @@ static const CGFloat kWDGMenuCancelGap=8;
 + (instancetype)shared;
 - (void)presentSheet:(WDGSheetController *)sheet;
 - (void)presentMenuWithTitle:(NSString *)title subtitle:(NSString *)subtitle items:(NSArray<WDGMenuItem *> *)items;
+- (void)presentMenuWithTitle:(NSString *)title subtitle:(NSString *)subtitle items:(NSArray<WDGMenuItem *> *)items dismissTitle:(NSString *)dismissTitle;
+- (void)showSettings;
 - (void)dismissOverlayWithAction:(WDGSheetBlock)action;
 - (void)removeOverlayImmediately;
 - (void)closePanelImmediately;
@@ -368,15 +436,6 @@ static const CGFloat kWDGMenuCancelGap=8;
     [b setImage:[UIImage systemImageNamed:symbol withConfiguration:config] forState:UIControlStateNormal];b.tintColor=UIColor.secondaryLabelColor;
     b.accessibilityLabel=label;[b addTarget:self action:selector forControlEvents:UIControlEventTouchUpInside];
     [b.widthAnchor constraintEqualToConstant:44].active=YES;[b.heightAnchor constraintEqualToConstant:44].active=YES;return b;
-}
-- (UIButton *)textLink:(NSString *)text action:(SEL)selector {
-    UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];b.translatesAutoresizingMaskIntoConstraints=NO;
-    b.backgroundColor=UIColor.clearColor;b.layer.borderWidth=0;b.tintColor=UIColor.secondaryLabelColor;
-    NSDictionary<NSAttributedStringKey,id> *attributes=@{NSFontAttributeName:[UIFont systemFontOfSize:12 weight:UIFontWeightRegular],
-        NSForegroundColorAttributeName:UIColor.secondaryLabelColor};
-    [b setAttributedTitle:[[NSAttributedString alloc] initWithString:text attributes:attributes] forState:UIControlStateNormal];
-    b.accessibilityLabel=text;[b addTarget:self action:selector forControlEvents:UIControlEventTouchUpInside];
-    return b;
 }
 - (UIView *)hairline {
     UIView *line=[UIView new];line.translatesAutoresizingMaskIntoConstraints=NO;line.userInteractionEnabled=NO;
@@ -473,7 +532,7 @@ static const CGFloat kWDGMenuCancelGap=8;
     [bubbleView addSubview:bag];
     [NSLayoutConstraint activateConstraints:@[[bag.centerXAnchor constraintEqualToAnchor:bubbleView.centerXAnchor],[bag.centerYAnchor constraintEqualToAnchor:bubbleView.centerYAnchor],[bag.widthAnchor constraintEqualToConstant:24],[bag.heightAnchor constraintEqualToConstant:24]]];
     UIButton *b=[UIButton buttonWithType:UIButtonTypeCustom];b.frame=bubbleView.bounds;b.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;b.backgroundColor=UIColor.clearColor;
-    b.accessibilityLabel=@"微店助手，打开面板";b.accessibilityIdentifier=@"WDG.FloatingButton";
+    b.accessibilityLabel=@"打开抢购面板";b.accessibilityIdentifier=@"WDG.FloatingButton";
     [b addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [b addTarget:self action:@selector(bubblePressDown) forControlEvents:UIControlEventTouchDown];
     [b addTarget:self action:@selector(bubblePressUp) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];
@@ -540,7 +599,7 @@ static const CGFloat kWDGMenuCancelGap=8;
 }
 - (void)buildCard {
     UIView *root=self.window.rootViewController.view;
-    self.scrim=[UIControl new];self.scrim.backgroundColor=[UIColor colorWithWhite:0 alpha:0.22];self.scrim.translatesAutoresizingMaskIntoConstraints=NO;self.scrim.accessibilityLabel=@"收起任务面板";self.scrim.accessibilityIdentifier=@"WDG.PanelScrim";
+    self.scrim=[UIControl new];self.scrim.backgroundColor=[UIColor colorWithWhite:0 alpha:0.22];self.scrim.translatesAutoresizingMaskIntoConstraints=NO;self.scrim.accessibilityLabel=@"收起面板";self.scrim.accessibilityIdentifier=@"WDG.PanelScrim";
     [self.scrim addTarget:self action:@selector(closePanel) forControlEvents:UIControlEventTouchUpInside];[root addSubview:self.scrim];
     [NSLayoutConstraint activateConstraints:@[[self.scrim.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],[self.scrim.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],[self.scrim.topAnchor constraintEqualToAnchor:root.topAnchor],[self.scrim.bottomAnchor constraintEqualToAnchor:root.bottomAnchor]]];
     self.card=[UIView new];self.card.backgroundColor=UIColor.clearColor;self.card.tintAdjustmentMode=UIViewTintAdjustmentModeNormal;self.card.layer.cornerRadius=kWDGCardRadius;self.card.layer.cornerCurve=kCACornerCurveContinuous;
@@ -555,9 +614,10 @@ static const CGFloat kWDGMenuCancelGap=8;
         [cardGlass.topAnchor constraintEqualToAnchor:self.card.topAnchor],
         [cardGlass.bottomAnchor constraintEqualToAnchor:self.card.bottomAnchor]]];
     CGFloat width=MIN(kWDGCardMaxWidth,self.window.bounds.size.width-kWDGCardScreenMargin);
-    [NSLayoutConstraint activateConstraints:@[[self.card.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],[self.card.centerYAnchor constraintEqualToAnchor:root.centerYAnchor],[self.card.widthAnchor constraintEqualToConstant:width],[self.card.topAnchor constraintGreaterThanOrEqualToAnchor:root.topAnchor constant:16],[self.card.bottomAnchor constraintLessThanOrEqualToAnchor:root.bottomAnchor constant:-16]]];
+    // Safe-area aware: the card never runs under the notch / home indicator.
+    [NSLayoutConstraint activateConstraints:@[[self.card.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],[self.card.centerYAnchor constraintEqualToAnchor:root.centerYAnchor],[self.card.widthAnchor constraintEqualToConstant:width],[self.card.topAnchor constraintGreaterThanOrEqualToAnchor:root.safeAreaLayoutGuide.topAnchor constant:16],[self.card.bottomAnchor constraintLessThanOrEqualToAnchor:root.safeAreaLayoutGuide.bottomAnchor constant:-16]]];
     UIScrollView *scroll=[UIScrollView new];scroll.translatesAutoresizingMaskIntoConstraints=NO;scroll.showsVerticalScrollIndicator=NO;scroll.alwaysBounceVertical=NO;scroll.keyboardDismissMode=UIScrollViewKeyboardDismissModeInteractive;scroll.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;[self.card addSubview:scroll];
-    // 固定底区（状态行 + 可选 statusDetail + 红色主按钮 + 取消 + 版本/诊断行）整块在 scroll 之外：
+    // 固定底区（状态行 + 可选 statusDetail + 主按钮/取消抢购 + 版本行）整块在 scroll 之外：
     // 高度由内容决定、竖直不可压缩，卡片触到 0.72 屏高上限时只压 scroll，底区永远完整可见。
     UIStackView *footer=[UIStackView new];footer.axis=UILayoutConstraintAxisVertical;footer.spacing=kWDGSectionGap;footer.translatesAutoresizingMaskIntoConstraints=NO;
     [footer setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
@@ -565,64 +625,92 @@ static const CGFloat kWDGMenuCancelGap=8;
     [NSLayoutConstraint activateConstraints:@[
         [scroll.leadingAnchor constraintEqualToAnchor:self.card.leadingAnchor constant:kWDGPadding],
         [scroll.trailingAnchor constraintEqualToAnchor:self.card.trailingAnchor constant:-kWDGPadding],
-        [scroll.topAnchor constraintEqualToAnchor:self.card.topAnchor constant:kWDGPadding],
+        [scroll.topAnchor constraintEqualToAnchor:self.card.topAnchor constant:8],
         [scroll.bottomAnchor constraintEqualToAnchor:footer.topAnchor constant:-kWDGScrollFooterGap],
         [footer.leadingAnchor constraintEqualToAnchor:self.card.leadingAnchor constant:kWDGPadding],
         [footer.trailingAnchor constraintEqualToAnchor:self.card.trailingAnchor constant:-kWDGPadding],
-        [footer.bottomAnchor constraintEqualToAnchor:self.card.bottomAnchor constant:-kWDGPadding]]];
+        [footer.bottomAnchor constraintEqualToAnchor:self.card.bottomAnchor constant:-8]]];
     NSLayoutConstraint *fitsContent=[scroll.heightAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.heightAnchor];fitsContent.priority=UILayoutPriorityDefaultHigh;
     NSLayoutConstraint *softCap=[self.card.heightAnchor constraintLessThanOrEqualToAnchor:root.heightAnchor multiplier:kWDGCardMaxHeightRatio];
     [NSLayoutConstraint activateConstraints:@[fitsContent,softCap]];
     UIStackView *stack=[UIStackView new];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=kWDGSectionGap;stack.translatesAutoresizingMaskIntoConstraints=NO;[scroll addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[[stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],[stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],[stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],[stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],[stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor]]];
-    UILabel *title=[self label:20 weight:UIFontWeightBold];title.text=@"准备开抢";
-    UIButton *more=[self iconButton:@"ellipsis" action:@selector(showMore) label:@"更多选项"],*close=[self iconButton:@"xmark" action:@selector(closePanel) label:@"收起面板"];
+    // Header: title on the left, ··· (more) and × (close) as 44pt targets on the right.
+    UILabel *title=[self label:20 weight:UIFontWeightBold];title.text=@"微店抢购";title.numberOfLines=1;title.accessibilityTraits=UIAccessibilityTraitHeader;
+    UIButton *more=[self iconButton:@"ellipsis.circle" action:@selector(showMore) label:@"更多"],*close=[self iconButton:@"xmark.circle.fill" action:@selector(closePanel) label:@"收起面板"];
     more.accessibilityIdentifier=@"WDG.More";close.accessibilityIdentifier=@"WDG.ClosePanel";
-    UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[title,more,close]];header.axis=UILayoutConstraintAxisHorizontal;header.alignment=UIStackViewAlignmentCenter;header.spacing=8;[stack addArrangedSubview:header];
+    UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[title,more,close]];header.axis=UILayoutConstraintAxisHorizontal;header.alignment=UIStackViewAlignmentCenter;header.spacing=0;[stack addArrangedSubview:header];
+    [stack setCustomSpacing:4 afterView:header];
     self.productLabel=[self label:15 weight:UIFontWeightMedium];self.productLabel.numberOfLines=2;self.productLabel.userInteractionEnabled=NO;
     self.detailLabel=[self rowDetail:nil];self.detailLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;
-    UIControl *product=[self rowWithSymbol:@"bag.fill" title:self.productLabel detail:self.detailLabel value:nil chevron:YES];
-    product.accessibilityIdentifier=@"WDG.CartTarget";product.accessibilityLabel=@"选择购物车目标";[product addTarget:self action:@selector(chooseCartTarget) forControlEvents:UIControlEventTouchUpInside];
+    UIControl *product=[self rowWithSymbol:@"bag" title:self.productLabel detail:self.detailLabel value:nil chevron:YES];
+    product.accessibilityIdentifier=@"WDG.CartTarget";product.accessibilityLabel=@"选择商品";[product addTarget:self action:@selector(chooseCartTarget) forControlEvents:UIControlEventTouchUpInside];
     self.datePicker=[UIDatePicker new];self.datePicker.datePickerMode=UIDatePickerModeDateAndTime;self.datePicker.preferredDatePickerStyle=UIDatePickerStyleWheels;self.datePicker.minuteInterval=1;
     self.datePicker.locale=[[NSLocale alloc] initWithLocaleIdentifier:@"zh_CN"];self.datePicker.timeZone=NSTimeZone.localTimeZone;self.datePicker.date=[NSDate dateWithTimeIntervalSinceNow:120];self.datePicker.date=[self selectedMinute];self.datePicker.accessibilityIdentifier=@"WDG.FireAt";
     self.timeValue=[self rowValue:nil mono:YES];
-    self.timeButton=[self rowWithSymbol:@"clock" title:[self rowTitle:@"开抢时间"] detail:[self rowDetail:@"点按选择 · 秒归零"] value:self.timeValue chevron:YES];
+    self.timeButton=[self rowWithSymbol:@"clock" title:[self rowTitle:@"开抢时间"] detail:[self rowDetail:@"整分开抢"] value:self.timeValue chevron:YES];
     self.timeButton.accessibilityIdentifier=@"WDG.OpenTimePicker";[self.timeButton addTarget:self action:@selector(showTimePicker) forControlEvents:UIControlEventTouchUpInside];
-    self.clockDetail=[self rowDetail:nil];self.clockDetail.text=[self clockSummary:WDGCore.shared.status[@"clock"]];
-    UIControl *clockRow=[self rowWithSymbol:@"arrow.triangle.2.circlepath" title:[self rowTitle:@"时钟校准"] detail:self.clockDetail value:nil chevron:NO];
-    clockRow.accessibilityIdentifier=@"WDG.ClockRow";clockRow.accessibilityLabel=@"时钟校准，只读展示";clockRow.userInteractionEnabled=NO;
     UIView *amountBox=[UIView new];amountBox.translatesAutoresizingMaskIntoConstraints=NO;
-    UILabel *currency=[self label:13 weight:UIFontWeightMedium];currency.text=@"¥";currency.textColor=UIColor.secondaryLabelColor;currency.numberOfLines=1;
-    self.maximumAmount=[UITextField new];self.maximumAmount.placeholder=@"0.00";self.maximumAmount.borderStyle=UITextBorderStyleNone;self.maximumAmount.backgroundColor=UIColor.clearColor;self.maximumAmount.keyboardType=UIKeyboardTypeDecimalPad;self.maximumAmount.textAlignment=NSTextAlignmentRight;self.maximumAmount.font=[UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightSemibold];self.maximumAmount.textColor=UIColor.labelColor;self.maximumAmount.tintColor=[self accent];self.maximumAmount.adjustsFontSizeToFitWidth=YES;self.maximumAmount.minimumFontSize=16;self.maximumAmount.accessibilityLabel=@"最高实付金额，含运费";self.maximumAmount.accessibilityIdentifier=@"WDG.MaximumTotal";self.maximumAmount.translatesAutoresizingMaskIntoConstraints=NO;
+    UILabel *currency=[self label:15 weight:UIFontWeightSemibold];currency.text=@"¥";currency.textColor=UIColor.secondaryLabelColor;currency.numberOfLines=1;
+    self.maximumAmount=[UITextField new];self.maximumAmount.placeholder=@"未填写";self.maximumAmount.borderStyle=UITextBorderStyleNone;self.maximumAmount.backgroundColor=UIColor.clearColor;self.maximumAmount.keyboardType=UIKeyboardTypeDecimalPad;self.maximumAmount.textAlignment=NSTextAlignmentRight;self.maximumAmount.font=[UIFont monospacedDigitSystemFontOfSize:20 weight:UIFontWeightSemibold];self.maximumAmount.textColor=UIColor.labelColor;self.maximumAmount.tintColor=[self accent];self.maximumAmount.adjustsFontSizeToFitWidth=YES;self.maximumAmount.minimumFontSize=15;self.maximumAmount.accessibilityLabel=@"最高实付，含运费";self.maximumAmount.accessibilityIdentifier=@"WDG.MaximumTotal";self.maximumAmount.translatesAutoresizingMaskIntoConstraints=NO;
     UIToolbar *toolbar=[UIToolbar new];toolbar.tintColor=[self accent];[toolbar sizeToFit];toolbar.items=@[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],[[UIBarButtonItem alloc] initWithTitle:@"完成" style:UIBarButtonItemStyleDone target:self action:@selector(endEditing)]];self.maximumAmount.inputAccessoryView=toolbar;
     [amountBox addSubview:currency];[amountBox addSubview:self.maximumAmount];
     [NSLayoutConstraint activateConstraints:@[[currency.leadingAnchor constraintEqualToAnchor:amountBox.leadingAnchor],[currency.firstBaselineAnchor constraintEqualToAnchor:self.maximumAmount.firstBaselineAnchor],[self.maximumAmount.leadingAnchor constraintEqualToAnchor:currency.trailingAnchor constant:4],[self.maximumAmount.trailingAnchor constraintEqualToAnchor:amountBox.trailingAnchor],[self.maximumAmount.centerYAnchor constraintEqualToAnchor:amountBox.centerYAnchor],[self.maximumAmount.widthAnchor constraintEqualToConstant:96],[self.maximumAmount.heightAnchor constraintEqualToConstant:32],[amountBox.heightAnchor constraintEqualToConstant:32]]];
     [amountBox addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(focusAmount)]];
-    UIView *money=[self rowWithSymbol:@"creditcard" title:[self rowTitle:@"最高实付"] detail:[self rowDetail:@"含运费"] value:amountBox chevron:NO];
+    UIView *money=[self rowWithSymbol:@"yensign.circle" title:[self rowTitle:@"最高实付"] detail:[self rowDetail:@"含运费，超出即不下单"] value:amountBox chevron:NO];
     money.accessibilityIdentifier=@"WDG.AmountRow";
-    UIStackView *rows=[[UIStackView alloc] initWithArrangedSubviews:@[product,[self hairline],self.timeButton,[self hairline],clockRow,[self hairline],money]];
-    rows.axis=UILayoutConstraintAxisVertical;rows.spacing=0;[stack addArrangedSubview:rows];
-    self.lanesBadge=[self label:11 weight:UIFontWeightSemibold];self.lanesBadge.text=@"2 路并发 · 可能重复下单";self.lanesBadge.textColor=[self accent];self.lanesBadge.numberOfLines=1;self.lanesBadge.hidden=YES;self.lanesBadge.accessibilityIdentifier=@"WDG.ConcurrentLanesBadge";[stack addArrangedSubview:self.lanesBadge];
-    self.statusDot=[UIView new];self.statusDot.layer.cornerRadius=3;self.statusDot.backgroundColor=[self accent];self.statusDot.translatesAutoresizingMaskIntoConstraints=NO;
-    [self.statusDot.widthAnchor constraintEqualToConstant:6].active=YES;[self.statusDot.heightAnchor constraintEqualToConstant:6].active=YES;
-    self.statusLabel=[self label:12 weight:UIFontWeightMedium];self.statusLabel.font=[UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];self.statusLabel.textColor=UIColor.secondaryLabelColor;self.statusLabel.numberOfLines=0;self.statusLabel.lineBreakMode=NSLineBreakByWordWrapping;self.statusLabel.accessibilityIdentifier=@"WDG.Countdown";
+    self.settingsDetail=[self rowDetail:nil];
+    UIControl *settings=[self rowWithSymbol:@"slider.horizontal.3" title:[self rowTitle:@"抢购设置"] detail:self.settingsDetail value:nil chevron:YES];
+    settings.accessibilityIdentifier=@"WDG.Settings";[settings addTarget:self action:@selector(showSettings) forControlEvents:UIControlEventTouchUpInside];
+    self.clockDetail=[self rowDetail:nil];self.clockDetail.text=[self clockSummary:WDGCore.shared.status[@"clock"]];
+    UIControl *clockRow=[self rowWithSymbol:@"checkmark.seal" title:[self rowTitle:@"时间校准"] detail:self.clockDetail value:nil chevron:NO];
+    clockRow.accessibilityIdentifier=@"WDG.ClockRow";clockRow.userInteractionEnabled=NO;
+    // Two inset groups: what/when/how much, then how (settings + clock status).
+    UIView *mainGroup=[self groupWithRows:@[product,self.timeButton,money]];
+    UIView *infoGroup=[self groupWithRows:@[settings,clockRow]];
+    [stack addArrangedSubview:mainGroup];[stack addArrangedSubview:infoGroup];
+    self.lanesBadge=[self label:12 weight:UIFontWeightSemibold];self.lanesBadge.textColor=UIColor.systemOrangeColor;self.lanesBadge.numberOfLines=1;self.lanesBadge.hidden=YES;self.lanesBadge.accessibilityIdentifier=@"WDG.ConcurrentLanesBadge";[stack addArrangedSubview:self.lanesBadge];
+    self.statusDot=[UIView new];self.statusDot.layer.cornerRadius=4;self.statusDot.backgroundColor=[self accent];self.statusDot.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.statusDot.widthAnchor constraintEqualToConstant:8].active=YES;[self.statusDot.heightAnchor constraintEqualToConstant:8].active=YES;
+    self.statusLabel=[self label:15 weight:UIFontWeightSemibold];self.statusLabel.font=[UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold];self.statusLabel.textColor=UIColor.labelColor;self.statusLabel.numberOfLines=0;self.statusLabel.lineBreakMode=NSLineBreakByWordWrapping;self.statusLabel.accessibilityIdentifier=@"WDG.Countdown";
     [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];[self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    UIStackView *statusRow=[[UIStackView alloc] initWithArrangedSubviews:@[self.statusDot,self.statusLabel]];statusRow.axis=UILayoutConstraintAxisHorizontal;statusRow.alignment=UIStackViewAlignmentCenter;statusRow.spacing=6;
+    UIStackView *statusRow=[[UIStackView alloc] initWithArrangedSubviews:@[self.statusDot,self.statusLabel]];statusRow.axis=UILayoutConstraintAxisHorizontal;statusRow.alignment=UIStackViewAlignmentCenter;statusRow.spacing=8;
     [statusRow setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];[footer addArrangedSubview:statusRow];
-    self.statusDetail=[self label:12 weight:UIFontWeightRegular];self.statusDetail.textColor=UIColor.secondaryLabelColor;self.statusDetail.numberOfLines=0;self.statusDetail.lineBreakMode=NSLineBreakByWordWrapping;self.statusDetail.hidden=YES;
+    self.statusDetail=[self label:13 weight:UIFontWeightRegular];self.statusDetail.textColor=UIColor.secondaryLabelColor;self.statusDetail.numberOfLines=4;self.statusDetail.lineBreakMode=NSLineBreakByTruncatingTail;self.statusDetail.hidden=YES;
     [self.statusDetail setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];[self.statusDetail setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [footer addArrangedSubview:self.statusDetail];
-    self.primaryButton=[UIButton buttonWithType:UIButtonTypeSystem];self.primaryButton.backgroundColor=[self accent];self.primaryButton.layer.cornerRadius=kWDGButtonRadius;self.primaryButton.layer.cornerCurve=kCACornerCurveContinuous;[self.primaryButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];self.primaryButton.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];[self.primaryButton setTitle:@"准备抢购" forState:UIControlStateNormal];self.primaryButton.accessibilityIdentifier=@"WDG.ArmTask";[self.primaryButton.heightAnchor constraintEqualToConstant:kWDGButtonHeight].active=YES;[self.primaryButton addTarget:self action:@selector(schedule) forControlEvents:UIControlEventTouchUpInside];[self.primaryButton addTarget:self action:@selector(buttonPressDown:) forControlEvents:UIControlEventTouchDown];[self.primaryButton addTarget:self action:@selector(buttonPressUp:) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];[footer addArrangedSubview:self.primaryButton];
-    self.cancelButton=[UIButton buttonWithType:UIButtonTypeSystem];self.cancelButton.tintColor=UIColor.secondaryLabelColor;self.cancelButton.titleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightMedium];[self.cancelButton setTitle:@"取消任务" forState:UIControlStateNormal];[self.cancelButton addTarget:self action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];self.cancelButton.accessibilityIdentifier=@"WDG.CancelTask";self.cancelButton.hidden=YES;[self.cancelButton.heightAnchor constraintEqualToConstant:40].active=YES;[footer addArrangedSubview:self.cancelButton];
-    self.versionLabel=[self label:10 weight:UIFontWeightRegular];self.versionLabel.textColor=UIColor.tertiaryLabelColor;self.versionLabel.textAlignment=NSTextAlignmentRight;self.versionLabel.numberOfLines=1;self.versionLabel.userInteractionEnabled=NO;
-    self.exportLink=[self textLink:@"导出诊断" action:@selector(export)];self.exportLink.accessibilityIdentifier=@"WDG.ExportDiagnostics";
-    UIView *footerLeft=[UIView new],*footerRight=[UIView new];
-    UIStackView *footerRow=[[UIStackView alloc] initWithArrangedSubviews:@[footerLeft,self.versionLabel,self.exportLink,footerRight]];
-    footerRow.axis=UILayoutConstraintAxisHorizontal;footerRow.alignment=UIStackViewAlignmentCenter;footerRow.spacing=8;
-    [footerLeft.widthAnchor constraintEqualToAnchor:footerRight.widthAnchor].active=YES;
-    [footerRow.heightAnchor constraintEqualToConstant:kWDGFooterHitHeight].active=YES;[footerRow setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
-    [footer addArrangedSubview:footerRow];
+    [footer setCustomSpacing:12 afterView:self.statusDetail];[footer setCustomSpacing:12 afterView:statusRow];
+    // Exactly one action is visible at a time: 设置抢购 (accent) when idle,
+    // 取消抢购 (neutral fill, red text) while a task is running.
+    self.primaryButton=WDGFilledButton(@"设置抢购",[self accent]);self.primaryButton.accessibilityIdentifier=@"WDG.ArmTask";[self.primaryButton addTarget:self action:@selector(schedule) forControlEvents:UIControlEventTouchUpInside];[self.primaryButton addTarget:self action:@selector(buttonPressDown:) forControlEvents:UIControlEventTouchDown];[self.primaryButton addTarget:self action:@selector(buttonPressUp:) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];[footer addArrangedSubview:self.primaryButton];
+    self.cancelButton=WDGFilledButton(@"取消抢购",UIColor.tertiarySystemFillColor);[self.cancelButton setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal];[self.cancelButton addTarget:self action:@selector(confirmCancel) forControlEvents:UIControlEventTouchUpInside];self.cancelButton.accessibilityIdentifier=@"WDG.CancelTask";self.cancelButton.hidden=YES;[footer addArrangedSubview:self.cancelButton];
+    self.versionLabel=[self label:11 weight:UIFontWeightRegular];self.versionLabel.textColor=UIColor.tertiaryLabelColor;self.versionLabel.textAlignment=NSTextAlignmentCenter;self.versionLabel.numberOfLines=1;self.versionLabel.userInteractionEnabled=NO;
+    [self.versionLabel.heightAnchor constraintEqualToConstant:kWDGFooterHitHeight].active=YES;[self.versionLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [footer setCustomSpacing:0 afterView:self.cancelButton];[footer setCustomSpacing:0 afterView:self.primaryButton];
+    [footer addArrangedSubview:self.versionLabel];
     [self updateTimeDisplay];
+}
+// Inset grouped box holding panel rows, with hairlines inset to the text column.
+- (UIView *)groupWithRows:(NSArray<UIView *> *)rows {
+    UIView *group=WDGGroupBox();
+    NSMutableArray<UIView *> *views=[NSMutableArray array];
+    [rows enumerateObjectsUsingBlock:^(UIView *row,NSUInteger index,__unused BOOL *stop){
+        if(index>0){
+            UIView *wrap=[UIView new];wrap.translatesAutoresizingMaskIntoConstraints=NO;wrap.userInteractionEnabled=NO;
+            UIView *line=[self hairline];[wrap addSubview:line];
+            [NSLayoutConstraint activateConstraints:@[[line.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:kWDGIconSide+12],[line.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor],[line.topAnchor constraintEqualToAnchor:wrap.topAnchor],[line.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor]]];
+            [views addObject:wrap];
+        }
+        [views addObject:row];
+    }];
+    UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:views];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=0;stack.translatesAutoresizingMaskIntoConstraints=NO;
+    [group addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor constraintEqualToAnchor:group.leadingAnchor constant:12],
+        [stack.trailingAnchor constraintEqualToAnchor:group.trailingAnchor constant:-12],
+        [stack.topAnchor constraintEqualToAnchor:group.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:group.bottomAnchor]]];
+    return group;
 }
 - (void)focusAmount {if(self.maximumAmount.enabled)[self.maximumAmount becomeFirstResponder];}
 - (void)endEditing {[self.card endEditing:YES];}
@@ -648,22 +736,18 @@ static const CGFloat kWDGMenuCancelGap=8;
         [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:kWDGPadding],
         [stack.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kWDGPadding],
         fitsContent]];
-    UILabel *title=[self label:17 weight:UIFontWeightSemibold];title.text=@"选择开抢时间";title.textAlignment=NSTextAlignmentCenter;title.numberOfLines=0;[stack addArrangedSubview:title];
-    [stack setCustomSpacing:6 afterView:title];
-    UILabel *hint=[self label:12 weight:UIFontWeightRegular];hint.text=@"本地时间 · 精确到整分钟（秒为 00）";hint.textColor=UIColor.secondaryLabelColor;hint.textAlignment=NSTextAlignmentCenter;hint.numberOfLines=0;[stack addArrangedSubview:hint];
-    [stack setCustomSpacing:10 afterView:hint];
+    UILabel *title=[self label:17 weight:UIFontWeightSemibold];title.text=@"开抢时间";title.textAlignment=NSTextAlignmentCenter;title.numberOfLines=0;title.accessibilityTraits=UIAccessibilityTraitHeader;[stack addArrangedSubview:title];
+    [stack setCustomSpacing:4 afterView:title];
+    UILabel *hint=[self label:13 weight:UIFontWeightRegular];hint.text=@"按手机本地时间，整分开抢";hint.textColor=UIColor.secondaryLabelColor;hint.textAlignment=NSTextAlignmentCenter;hint.numberOfLines=0;[stack addArrangedSubview:hint];
+    [stack setCustomSpacing:8 afterView:hint];
     [self.datePicker removeFromSuperview];self.datePicker.translatesAutoresizingMaskIntoConstraints=NO;
     self.datePicker.datePickerMode=UIDatePickerModeDateAndTime;self.datePicker.preferredDatePickerStyle=UIDatePickerStyleWheels;self.datePicker.minuteInterval=1;
     [stack addArrangedSubview:self.datePicker];[self.datePicker.heightAnchor constraintEqualToConstant:216].active=YES;
     [stack setCustomSpacing:16 afterView:self.datePicker];
-    UIButton *done=[UIButton buttonWithType:UIButtonTypeSystem];done.translatesAutoresizingMaskIntoConstraints=NO;
-    done.backgroundColor=[self accent];done.layer.cornerRadius=kWDGButtonRadius;done.layer.cornerCurve=kCACornerCurveContinuous;done.clipsToBounds=YES;
-    [done setTitle:@"完成" forState:UIControlStateNormal];[done setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];done.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-    [done.heightAnchor constraintEqualToConstant:kWDGButtonHeight].active=YES;
+    UIButton *done=WDGFilledButton(@"完成",[self accent]);done.accessibilityIdentifier=@"WDG.TimePickerDone";
     [done addTarget:self action:@selector(finishTimePicker) forControlEvents:UIControlEventTouchUpInside];[stack addArrangedSubview:done];
-    UIButton *cancel=[UIButton buttonWithType:UIButtonTypeSystem];cancel.translatesAutoresizingMaskIntoConstraints=NO;cancel.tintColor=UIColor.secondaryLabelColor;
-    [cancel setTitle:@"取消" forState:UIControlStateNormal];cancel.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
-    [cancel.heightAnchor constraintEqualToConstant:40].active=YES;
+    [stack setCustomSpacing:4 afterView:done];
+    UIButton *cancel=WDGPlainButton(@"取消");cancel.accessibilityIdentifier=@"WDG.TimePickerCancel";
     [cancel addTarget:self action:@selector(cancelTimePicker) forControlEvents:UIControlEventTouchUpInside];[stack addArrangedSubview:cancel];
     [self.window.rootViewController.view layoutIfNeeded];
     // The panel card stays visible while the overlay fades in (dimmed by the
@@ -684,47 +768,94 @@ static const CGFloat kWDGMenuCancelGap=8;
     self.datePicker.date=[self selectedMinute];self.dateBeforeEditing=nil;[self updateTimeDisplay];
     [self dismissOverlayWithAction:^{[self.datePicker removeFromSuperview];}];
 }
+- (BOOL)taskLocked {
+    NSString *phase=WDGCore.shared.status[@"task"][@"state"];
+    return [@[@"armed",@"firing",@"preheating",@"waitingSale",@"sending",@"unknown"] containsObject:phase?:@""];
+}
+- (NSString *)settingsSummary {
+    NSDictionary *core=WDGCore.shared.status;
+    BOOL retryOn=[core[@"retryEnabled"] boolValue];
+    NSUInteger window=[core[@"retryWindow"] unsignedIntegerValue]?:60;
+    NSString *retry=retryOn?[NSString stringWithFormat:@"自动重试 %lu 秒",(unsigned long)window]:@"不重试";
+    NSString *lanes=self.concurrentLanes>1?[NSString stringWithFormat:@"%lu 路并发",(unsigned long)self.concurrentLanes]:@"单路";
+    return [NSString stringWithFormat:@"%@ · %@",retry,lanes];
+}
+// 00:12 under an hour, 1:02:03 above. Rounded up so 00:00 means "now".
+static NSString *WDGCountdownText(NSTimeInterval seconds) {
+    NSInteger t=(NSInteger)ceil(MAX(0,isfinite(seconds)?seconds:0));
+    if(t>=3600)return [NSString stringWithFormat:@"%ld:%02ld:%02ld",(long)(t/3600),(long)(t/60%60),(long)(t%60)];
+    return [NSString stringWithFormat:@"%02ld:%02ld",(long)(t/60),(long)(t%60)];
+}
+// "第 2 次：系统繁忙，请稍后再试（2001）" -> "系统繁忙" for the one-line status.
+static NSString *WDGShortError(NSString *text) {
+    if(![text isKindOfClass:NSString.class]||!text.length)return @"";
+    NSRange colon=[text rangeOfString:@"："];
+    if([text hasPrefix:@"第"]&&colon.location!=NSNotFound&&colon.location<8)text=[text substringFromIndex:NSMaxRange(colon)];
+    NSRange paren=[text rangeOfString:@"（"];
+    if(paren.location!=NSNotFound&&paren.location>=2)text=[text substringToIndex:paren.location];
+    NSRange comma=[text rangeOfString:@"，"];
+    if(comma.location!=NSNotFound&&comma.location>=2)text=[text substringToIndex:comma.location];
+    text=[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return text.length>12?[[text substringToIndex:12] stringByAppendingString:@"…"]:text;
+}
 - (void)refresh {
     if(!self.card)return;
     NSArray *items=WDGCartSelectedLines();NSDictionary *state=WDGCore.shared.status,*task=state[@"task"];NSString *phase=task[@"state"];
     NSString *taskAction=[task[@"action"] isKindOfClass:NSString.class]?task[@"action"]:@"";
     BOOL detailTask=[taskAction isEqualToString:@"detailOnce"]&&[@[@"armed",@"firing",@"preheating",@"sending",@"waitingSale"] containsObject:phase];
     NSString *source=[WDGCartDiagnostics()[@"selectionSource"] isEqual:@"assistant_explicit"]?@"手动指定":@"购物车勾选";
-    if(detailTask){self.productLabel.text=@"详情页直提";self.detailLabel.text=@"到点先点立即购买，再用新确认页提交";}
-    else if(items.count){NSDictionary *first=items.firstObject;self.productLabel.text=first[@"title"]?:@"购物车商品";self.detailLabel.text=[NSString stringWithFormat:@"%@ · %@ × %@%@",source,first[@"skuTitle"]?:@"未选规格",first[@"quantity"]?:@"?",items.count>1?[NSString stringWithFormat:@" · 共 %lu 条",(unsigned long)items.count]:@""];}
-    else {self.productLabel.text=@"选择要抢的商品";self.detailLabel.text=@"跟随购物车勾选 · 点此手动指定";}
+    if(detailTask){self.productLabel.text=@"详情页直提";self.detailLabel.text=@"到点自动点「立即购买」并提交";}
+    else if(items.count){NSDictionary *first=items.firstObject;self.productLabel.text=first[@"title"]?:@"购物车商品";self.detailLabel.text=[NSString stringWithFormat:@"%@ · %@ × %@%@",source,first[@"skuTitle"]?:@"默认规格",first[@"quantity"]?:@"?",items.count>1?[NSString stringWithFormat:@" · 共 %lu 件",(unsigned long)items.count]:@""];}
+    else {self.productLabel.text=@"选择商品";self.detailLabel.text=@"默认跟随购物车勾选，点此手动指定";}
     BOOL active=[@[@"armed",@"firing",@"preheating",@"waitingSale",@"sending"] containsObject:phase],unknown=[phase isEqual:@"unknown"];
     // Keep-alive is shown honestly: audio keeps a locked phone running; without
     // it iOS only grants a background task of roughly 30 seconds.
     NSDictionary *keep=[state[@"keepAlive"] isKindOfClass:NSDictionary.class]?state[@"keepAlive"]:@{};
-    NSString *keepText=[keep[@"mode"] isEqual:@"audio"]?@"后台保活：音频":@"后台保活受限，约30秒";
+    BOOL keepLimited=![keep[@"mode"] isEqual:@"audio"];
     NSUInteger attempt=[task[@"attempt"] unsignedIntegerValue];
-    NSTimeInterval windowLeft=[task[@"retryWindowEndsAt"] isKindOfClass:NSNumber.class]?[task[@"retryWindowEndsAt"] doubleValue]-NSDate.date.timeIntervalSince1970:-1;
-    if([@[@"armed",@"waitingSale"] containsObject:phase]){NSTimeInterval s=MAX(0,[task[@"dueAt"] doubleValue]-NSDate.date.timeIntervalSince1970);self.statusLabel.text=[NSString stringWithFormat:@"距离开抢 %02ld:%02ld:%02ld · %@",(long)(s/3600),(long)((NSInteger)s/60%60),(long)((NSInteger)s%60),keepText];}
-    else if([phase isEqual:@"sending"]&&attempt>0)self.statusLabel.text=windowLeft>0?[NSString stringWithFormat:@"第 %lu 次提交 · 重试剩余 %.0f 秒",(unsigned long)attempt,ceil(windowLeft)]:[NSString stringWithFormat:@"第 %lu 次提交 · 等待结果",(unsigned long)attempt];
-    else if([phase isEqual:@"preheating"]&&windowLeft>0&&[task[@"dueAt"] doubleValue]<=NSDate.date.timeIntervalSince1970)self.statusLabel.text=[NSString stringWithFormat:@"到点确认中 · 重试剩余 %.0f 秒",ceil(windowLeft)];
-    else self.statusLabel.text=@{@"idle":@"待准备",@"firing":@"准备中 · 正在提交",@"preheating":@"正在确认商品",@"sending":@"已提交 · 等待结果",@"apiSucceeded":@"接口已返回成功 · 请核对订单",@"failed":@"本次未完成",@"cancelled":@"任务已取消",@"fired":@"本地演练完成",@"unknown":@"订单结果待核对"}[phase]?:@"待准备";
+    NSTimeInterval now=NSDate.date.timeIntervalSince1970;
+    NSTimeInterval windowLeft=[task[@"retryWindowEndsAt"] isKindOfClass:NSNumber.class]?[task[@"retryWindowEndsAt"] doubleValue]-now:-1;
+    NSString *lastError=[task[@"lastError"] isKindOfClass:NSString.class]?task[@"lastError"]:@"";
+    NSString *status=nil;
+    if([@[@"armed",@"waitingSale"] containsObject:phase]){
+        status=[NSString stringWithFormat:@"等待开抢 · %@",WDGCountdownText([task[@"dueAt"] doubleValue]-now)];
+        if(keepLimited)status=[status stringByAppendingString:@" · 后台受限"];
+    } else if([phase isEqual:@"sending"]&&attempt>1){
+        NSString *err=WDGShortError(lastError);
+        status=err.length?[NSString stringWithFormat:@"第 %lu 次重试 · %@",(unsigned long)(attempt-1),err]:
+            (windowLeft>0?[NSString stringWithFormat:@"第 %lu 次重试 · 剩余 %.0f 秒",(unsigned long)(attempt-1),ceil(windowLeft)]:[NSString stringWithFormat:@"第 %lu 次重试",(unsigned long)(attempt-1)]);
+    } else if([phase isEqual:@"sending"]&&attempt==1){
+        status=windowLeft>0?[NSString stringWithFormat:@"正在提交 · 剩余 %.0f 秒",ceil(windowLeft)]:@"已提交 · 等待结果";
+    } else if([phase isEqual:@"preheating"]&&windowLeft>0&&[task[@"dueAt"] doubleValue]<=now){
+        status=[NSString stringWithFormat:@"到点确认中 · 剩余 %.0f 秒",ceil(windowLeft)];
+    } else {
+        status=@{@"idle":@"尚未设置",@"firing":@"正在提交",@"preheating":@"正在确认订单",@"sending":@"已提交 · 等待结果",@"apiSucceeded":@"下单成功 · 请核对订单",@"failed":@"抢购未成功",@"cancelled":@"已取消",@"fired":@"演练完成",@"unknown":@"结果未知 · 请核对订单"}[phase?:@""]?:@"尚未设置";
+    }
+    self.statusLabel.text=status;
     NSUInteger lanes=(active||unknown)?MAX((NSUInteger)1,[task[@"concurrentLanes"] unsignedIntegerValue]):self.concurrentLanes;
-    self.lanesBadge.text=[NSString stringWithFormat:@"%lu 路并发 · 可能重复下单",(unsigned long)lanes];
+    self.lanesBadge.text=[NSString stringWithFormat:@"⚠︎ %lu 路并发 · 可能多单",(unsigned long)lanes];
     self.lanesBadge.hidden=lanes<2;
     NSString *reason=[task[@"reason"] isKindOfClass:NSString.class]?task[@"reason"]:@"";
-    NSString *lastError=[task[@"lastError"] isKindOfClass:NSString.class]?task[@"lastError"]:@"";
     if(lastError.length&&(active||unknown||[phase isEqual:@"failed"])&&[reason rangeOfString:lastError].location==NSNotFound)
         reason=reason.length?[NSString stringWithFormat:@"%@\n最近错误：%@",reason,lastError]:[@"最近错误：" stringByAppendingString:lastError];
-    if(active&&![keep[@"mode"] isEqual:@"audio"]&&[keep[@"audioIssue"] length])
+    if(active&&keepLimited&&[keep[@"audioIssue"] length])
         reason=[reason stringByAppendingFormat:@"%@后台保活：%@",reason.length?@"\n":@"",keep[@"audioIssue"]];
     self.statusDetail.text=reason;self.statusDetail.hidden=!reason.length;
-    UIColor *statusColor=[phase isEqual:@"apiSucceeded"]?UIColor.systemGreenColor:((unknown||[phase isEqual:@"failed"])?UIColor.systemOrangeColor:[self accent]);
-    self.statusDot.backgroundColor=statusColor;self.statusLabel.textColor=UIColor.secondaryLabelColor;
-    self.primaryButton.enabled=!active&&!unknown;self.primaryButton.alpha=self.primaryButton.enabled?1:0.52;
-    [self.primaryButton setTitle:active?@"已准备，等待执行":(unknown?@"请先核对订单结果":@"准备抢购") forState:UIControlStateNormal];
-    self.cancelButton.hidden=!active;self.datePicker.enabled=!active&&!unknown;self.timeButton.enabled=!active&&!unknown;self.timeButton.alpha=self.timeButton.enabled?1:0.6;self.maximumAmount.enabled=!active&&!unknown;
+    UIColor *statusColor=[phase isEqual:@"apiSucceeded"]?UIColor.systemGreenColor:((unknown||[phase isEqual:@"failed"])?UIColor.systemOrangeColor:(active?[self accent]:UIColor.tertiaryLabelColor));
+    self.statusDot.backgroundColor=statusColor;
+    self.primaryButton.hidden=active;self.cancelButton.hidden=!active;
+    self.primaryButton.enabled=!active&&!unknown;self.primaryButton.alpha=self.primaryButton.enabled?1:0.5;
+    NSString *primaryTitle=unknown?@"请先核对订单结果":@"设置抢购";
+    if(![[self.primaryButton titleForState:UIControlStateNormal] isEqualToString:primaryTitle])[self.primaryButton setTitle:primaryTitle forState:UIControlStateNormal];
+    self.datePicker.enabled=!active&&!unknown;self.timeButton.enabled=!active&&!unknown;self.timeButton.alpha=self.timeButton.enabled?1:0.5;self.maximumAmount.enabled=!active&&!unknown;
     self.clockDetail.text=[self clockSummary:state[@"clock"]];
+    self.settingsDetail.text=[self settingsSummary];
     self.versionLabel.text=[NSString stringWithFormat:@"微店助手 %@ · %@",state[@"version"],state[@"build"]];
 }
 - (void)alert:(NSString *)title message:(NSString *)message {
     NSString *line=[[(message?:@"") stringByReplacingOccurrencesOfString:@"\n" withString:@" "] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:title message:line preferredStyle:UIAlertControllerStyleAlert];[a addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];[self.window.rootViewController presentViewController:a animated:YES completion:nil];
+    if([line isEqualToString:title?:@""])line=@"";
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:title message:line.length?line:nil preferredStyle:UIAlertControllerStyleAlert];[a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];[self.window.rootViewController presentViewController:a animated:YES completion:nil];
 }
 - (CGFloat)overlayCardWidth {
     CGFloat width=CGRectGetWidth(self.card.bounds);
@@ -755,73 +886,83 @@ static const CGFloat kWDGMenuCancelGap=8;
     [root layoutIfNeeded];
     return overlay;
 }
-- (UIView *)navRowWithTitle:(NSString *)title tag:(NSInteger)tag {
-    WDGRowControl *row=[self menuRowWithTitle:title color:UIColor.labelColor checked:NO tag:tag];
-    UIImageSymbolConfiguration *config=[UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold];
-    UIImageView *chevron=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:config]];
-    chevron.tintColor=UIColor.tertiaryLabelColor;chevron.translatesAutoresizingMaskIntoConstraints=NO;chevron.userInteractionEnabled=NO;
-    [row addSubview:chevron];
-    [NSLayoutConstraint activateConstraints:@[
-        [chevron.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-12],
-        [chevron.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]]];
+// Menu rows: [icon] title ........ value [switch | ✓ | ›]. One builder for
+// every list (pickers, settings, ···), so rows look and behave the same.
+- (WDGRowControl *)menuRowForItem:(WDGMenuItem *)item index:(NSUInteger)index separator:(BOOL)separator {
+    WDGRowControl *row=[WDGRowControl new];row.translatesAutoresizingMaskIntoConstraints=NO;row.tag=(NSInteger)index;
+    row.accessibilityIdentifier=item.identifier?:[NSString stringWithFormat:@"WDG.MenuRow.%lu",(unsigned long)index];
+    row.accessibilityLabel=item.value.length?[NSString stringWithFormat:@"%@，%@",item.title,item.value]:item.title;
+    if(item.checked)row.accessibilityTraits=UIAccessibilityTraitSelected;
+    CGFloat textLeading=16;
+    NSMutableArray<NSLayoutConstraint *> *rules=[NSMutableArray arrayWithObject:[row.heightAnchor constraintGreaterThanOrEqualToConstant:kWDGMenuRowHeight]];
+    UIColor *titleColor=item.destructive?UIColor.systemRedColor:UIColor.labelColor;
+    if(item.symbol.length){
+        UIImageSymbolConfiguration *config=[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightMedium];
+        UIImageView *icon=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:item.symbol withConfiguration:config]];
+        icon.tintColor=item.destructive?UIColor.systemRedColor:WDGSheetAccent();icon.tintAdjustmentMode=UIViewTintAdjustmentModeNormal;
+        icon.contentMode=UIViewContentModeCenter;icon.translatesAutoresizingMaskIntoConstraints=NO;icon.userInteractionEnabled=NO;[row addSubview:icon];
+        [rules addObjectsFromArray:@[[icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:12],[icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],[icon.widthAnchor constraintEqualToConstant:24],[icon.heightAnchor constraintEqualToConstant:24]]];
+        textLeading=48;
+    }
+    if(separator){
+        UIView *line=[self menuHairline];[row addSubview:line];
+        [rules addObjectsFromArray:@[[line.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:textLeading],[line.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],[line.topAnchor constraintEqualToAnchor:row.topAnchor]]];
+    }
+    UILabel *label=[UILabel new];label.translatesAutoresizingMaskIntoConstraints=NO;label.userInteractionEnabled=NO;
+    label.font=[UIFont systemFontOfSize:16 weight:UIFontWeightRegular];label.textColor=titleColor;label.text=item.title;
+    label.numberOfLines=2;label.lineBreakMode=NSLineBreakByTruncatingTail;[row addSubview:label];
+    [label setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh+1 forAxis:UILayoutConstraintAxisHorizontal];
+    [rules addObjectsFromArray:@[[label.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:textLeading],[label.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],[label.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:10],[label.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor constant:-10]]];
+    UIView *accessory=nil;
+    if(item.isSwitch){
+        WDGSwitch *toggle=[WDGSwitch new];toggle.translatesAutoresizingMaskIntoConstraints=NO;toggle.onTintColor=WDGSheetAccent();toggle.on=item.switchOn;
+        toggle.tintAdjustmentMode=UIViewTintAdjustmentModeNormal;toggle.accessibilityLabel=item.title;toggle.enabled=item.enabled;
+        void (^handler)(BOOL)=[item.switchHandler copy];
+        __weak WDGSwitch *weakToggle=toggle;
+        toggle.onToggle=^(BOOL value){if(handler)handler(value);if(weakToggle)[weakToggle setOn:value animated:YES];};
+        [toggle addTarget:toggle action:@selector(fireToggle) forControlEvents:UIControlEventValueChanged];
+        [row addSubview:toggle];accessory=toggle;
+        [row addTarget:self action:@selector(tapSwitchRow:) forControlEvents:UIControlEventTouchUpInside];
+    } else {
+        NSString *symbol=item.checked?@"checkmark":(item.showsChevron?@"chevron.right":nil);
+        if(symbol){
+            UIImageSymbolConfiguration *config=[UIImageSymbolConfiguration configurationWithPointSize:item.checked?15:13 weight:UIImageSymbolWeightSemibold];
+            UIImageView *mark=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:symbol withConfiguration:config]];
+            mark.tintColor=item.checked?WDGSheetAccent():UIColor.tertiaryLabelColor;mark.tintAdjustmentMode=UIViewTintAdjustmentModeNormal;
+            mark.contentMode=UIViewContentModeCenter;mark.translatesAutoresizingMaskIntoConstraints=NO;mark.userInteractionEnabled=NO;[row addSubview:mark];
+            [rules addObjectsFromArray:@[[mark.widthAnchor constraintEqualToConstant:kWDGMenuCheckSide],[mark.heightAnchor constraintEqualToConstant:kWDGMenuCheckSide]]];
+            accessory=mark;
+        }
+        [row addTarget:self action:@selector(menuRowTapped:) forControlEvents:UIControlEventTouchUpInside];
+    }
+    if(accessory)[rules addObjectsFromArray:@[[accessory.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-12],[accessory.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]]];
+    UIView *right=accessory;
+    if(item.value.length){
+        UILabel *value=[UILabel new];value.translatesAutoresizingMaskIntoConstraints=NO;value.userInteractionEnabled=NO;
+        value.font=[UIFont systemFontOfSize:16 weight:UIFontWeightRegular];value.textColor=UIColor.secondaryLabelColor;value.text=item.value;value.numberOfLines=1;value.textAlignment=NSTextAlignmentRight;
+        [value setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+        [row addSubview:value];
+        [rules addObjectsFromArray:@[right?[value.trailingAnchor constraintEqualToAnchor:right.leadingAnchor constant:-8]:[value.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-12],[value.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]]];
+        right=value;
+    }
+    [rules addObject:right?[label.trailingAnchor constraintLessThanOrEqualToAnchor:right.leadingAnchor constant:-8]:[label.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor constant:-12]];
+    [NSLayoutConstraint activateConstraints:rules];
+    row.enabled=item.enabled;if(!item.enabled)row.alpha=0.4;
+    item.rowView=row;
     return row;
 }
-- (UIView *)switchRowWithTitle:(NSString *)title on:(BOOL)on handler:(void (^)(BOOL on))handler {
-    WDGRowControl *row=[WDGRowControl new];row.translatesAutoresizingMaskIntoConstraints=NO;
-    row.accessibilityLabel=title;
-    UILabel *label=[UILabel new];label.translatesAutoresizingMaskIntoConstraints=NO;label.userInteractionEnabled=NO;
-    label.font=[UIFont systemFontOfSize:15 weight:UIFontWeightRegular];label.textColor=UIColor.labelColor;label.text=title;label.numberOfLines=1;
-    WDGSwitch *toggle=[WDGSwitch new];toggle.translatesAutoresizingMaskIntoConstraints=NO;toggle.onTintColor=WDGSheetAccent();toggle.on=on;
-    toggle.tintAdjustmentMode=UIViewTintAdjustmentModeNormal;
-    toggle.accessibilityLabel=title;
-    __weak WDGSwitch *weakToggle=toggle;
-    toggle.onToggle=^(BOOL value){if(handler)handler(value);if(weakToggle)[weakToggle setOn:value animated:YES];};
-    [toggle addTarget:toggle action:@selector(fireToggle) forControlEvents:UIControlEventValueChanged];
-    [row addSubview:label];[row addSubview:toggle];
-    [NSLayoutConstraint activateConstraints:@[
-        [label.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16],
-        [label.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [label.trailingAnchor constraintLessThanOrEqualToAnchor:toggle.leadingAnchor constant:-10],
-        [toggle.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-12],
-        [toggle.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [row.heightAnchor constraintGreaterThanOrEqualToConstant:kWDGMenuRowHeight]]];
-    [row addTarget:self action:@selector(tapSwitchRow:) forControlEvents:UIControlEventTouchUpInside];
-    return row;
+- (void)setMenuItem:(WDGMenuItem *)item enabled:(BOOL)enabled {
+    item.enabled=enabled;
+    UIControl *row=item.rowView;if(!row)return;
+    row.enabled=enabled;[UIView animateWithDuration:0.15 animations:^{row.alpha=enabled?1:0.4;}];
 }
 - (void)tapSwitchRow:(WDGRowControl *)sender {
-    for(UIView *view in sender.subviews) if([view isKindOfClass:WDGSwitch.class]){WDGSwitch *toggle=(WDGSwitch *)view;[toggle setOn:!toggle.isOn animated:YES];[toggle fireToggle];return;}
+    for(UIView *view in sender.subviews) if([view isKindOfClass:WDGSwitch.class]){WDGSwitch *toggle=(WDGSwitch *)view;if(!toggle.enabled)return;[toggle setOn:!toggle.isOn animated:YES];[toggle fireToggle];return;}
 }
 - (UIView *)menuHairline {
     UIView *line=[UIView new];line.translatesAutoresizingMaskIntoConstraints=NO;line.userInteractionEnabled=NO;
     line.backgroundColor=UIColor.separatorColor;
     [line.heightAnchor constraintEqualToConstant:kWDGHairlineHeight].active=YES;return line;
-}
-- (WDGRowControl *)menuRowWithTitle:(NSString *)title color:(UIColor *)color checked:(BOOL)checked tag:(NSInteger)tag {
-    WDGRowControl *row=[WDGRowControl new];row.translatesAutoresizingMaskIntoConstraints=NO;row.tag=tag;
-    row.layer.cornerRadius=10;row.layer.cornerCurve=kCACornerCurveContinuous;row.layer.masksToBounds=YES;
-    row.accessibilityLabel=title;row.accessibilityIdentifier=tag<0?@"WDG.MenuCancel":[NSString stringWithFormat:@"WDG.MenuRow.%ld",(long)tag];
-    UILabel *label=[UILabel new];label.translatesAutoresizingMaskIntoConstraints=NO;label.userInteractionEnabled=NO;
-    label.font=[UIFont systemFontOfSize:15 weight:UIFontWeightRegular];label.textColor=color;label.text=title;
-    label.numberOfLines=2;label.lineBreakMode=NSLineBreakByTruncatingTail;[row addSubview:label];
-    NSMutableArray<NSLayoutConstraint *> *rules=[NSMutableArray arrayWithObjects:
-        [label.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16],
-        [label.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [label.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:6],
-        [label.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor constant:-6],
-        [row.heightAnchor constraintEqualToConstant:kWDGMenuRowHeight],nil];
-    UIView *right=nil;
-    if(checked){
-        UIImageSymbolConfiguration *config=[UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];
-        UIImageView *check=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"checkmark" withConfiguration:config]];
-        check.tintColor=WDGSheetAccent();check.contentMode=UIViewContentModeScaleAspectFit;check.translatesAutoresizingMaskIntoConstraints=NO;check.userInteractionEnabled=NO;[row addSubview:check];
-        [rules addObjectsFromArray:@[[check.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-12],[check.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],[check.widthAnchor constraintEqualToConstant:kWDGMenuCheckSide],[check.heightAnchor constraintEqualToConstant:kWDGMenuCheckSide]]];
-        right=check;
-    }
-    if(right)[rules addObject:[label.trailingAnchor constraintLessThanOrEqualToAnchor:right.leadingAnchor constant:-10]];
-    else [rules addObject:[label.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor]];
-    [NSLayoutConstraint activateConstraints:rules];
-    [row addTarget:self action:@selector(menuRowTapped:) forControlEvents:UIControlEventTouchUpInside];
-    return row;
 }
 - (void)menuRowTapped:(WDGRowControl *)sender {
     if(self.overlayBusy||!self.overlay||!sender.enabled)return;
@@ -834,34 +975,29 @@ static const CGFloat kWDGMenuCancelGap=8;
     WDGSheetBlock action=[item.action copy];
     [self dismissOverlayWithAction:action];
 }
-- (void)installMenuTitle:(NSString *)title subtitle:(NSString *)subtitle items:(NSArray<WDGMenuItem *> *)items inCard:(UIView *)card {
+- (void)menuDismissTapped {
+    if(self.overlayBusy||!self.overlay)return;
+    [self dismissOverlayWithAction:nil];
+}
+- (void)installMenuTitle:(NSString *)title subtitle:(NSString *)subtitle items:(NSArray<WDGMenuItem *> *)items dismissTitle:(NSString *)dismissTitle inCard:(UIView *)card {
     UIScrollView *scroll=[UIScrollView new];scroll.translatesAutoresizingMaskIntoConstraints=NO;
     scroll.showsVerticalScrollIndicator=NO;scroll.showsHorizontalScrollIndicator=NO;scroll.alwaysBounceVertical=NO;scroll.alwaysBounceHorizontal=NO;
     scroll.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;[card addSubview:scroll];
-    UIView *cancelBar=[UIView new];cancelBar.translatesAutoresizingMaskIntoConstraints=NO;[card addSubview:cancelBar];
-    UIView *cancelLine=[UIView new];cancelLine.translatesAutoresizingMaskIntoConstraints=NO;cancelLine.userInteractionEnabled=NO;
-    cancelLine.backgroundColor=UIColor.separatorColor;[cancelBar addSubview:cancelLine];
-    WDGRowControl *cancelRow=[self menuRowWithTitle:@"取消" color:UIColor.secondaryLabelColor checked:NO tag:-1];
-    for(UIView *view in cancelRow.subviews) if([view isKindOfClass:UILabel.class]){UILabel *label=(UILabel *)view;label.textAlignment=NSTextAlignmentCenter;[label.trailingAnchor constraintEqualToAnchor:cancelRow.trailingAnchor constant:-16].active=YES;break;}
-    [cancelBar addSubview:cancelRow];
+    // Dismiss is a neutral filled button pinned under the list: 取消 for
+    // pickers, 完成 for settings whose switches apply immediately.
+    UIButton *dismiss=WDGFilledButton(dismissTitle.length?dismissTitle:@"取消",UIColor.tertiarySystemFillColor);
+    [dismiss setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
+    dismiss.accessibilityIdentifier=@"WDG.MenuCancel";[dismiss addTarget:self action:@selector(menuDismissTapped) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:dismiss];
     NSLayoutConstraint *fitsContent=[scroll.heightAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.heightAnchor];fitsContent.priority=UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
-        [scroll.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
-        [scroll.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
-        [scroll.topAnchor constraintEqualToAnchor:card.topAnchor constant:kWDGPadding],
-        [scroll.bottomAnchor constraintEqualToAnchor:cancelBar.topAnchor constant:-kWDGMenuCancelGap],
-        [cancelBar.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
-        [cancelBar.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
-        [cancelBar.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
-        [cancelBar.heightAnchor constraintEqualToConstant:kWDGHairlineHeight+kWDGMenuCancelGap+kWDGMenuRowHeight+10],
-        [cancelLine.leadingAnchor constraintEqualToAnchor:cancelBar.leadingAnchor],
-        [cancelLine.trailingAnchor constraintEqualToAnchor:cancelBar.trailingAnchor],
-        [cancelLine.topAnchor constraintEqualToAnchor:cancelBar.topAnchor],
-        [cancelLine.heightAnchor constraintEqualToConstant:kWDGHairlineHeight],
-        [cancelRow.leadingAnchor constraintEqualToAnchor:cancelBar.leadingAnchor constant:16],
-        [cancelRow.trailingAnchor constraintEqualToAnchor:cancelBar.trailingAnchor constant:-16],
-        [cancelRow.topAnchor constraintEqualToAnchor:cancelLine.bottomAnchor constant:kWDGMenuCancelGap],
-        [cancelRow.bottomAnchor constraintEqualToAnchor:cancelBar.bottomAnchor constant:-10],
+        [scroll.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kWDGPadding],
+        [scroll.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kWDGPadding],
+        [scroll.topAnchor constraintEqualToAnchor:card.topAnchor constant:kWDGPadding+8],
+        [scroll.bottomAnchor constraintEqualToAnchor:dismiss.topAnchor constant:-kWDGPadding],
+        [dismiss.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kWDGPadding],
+        [dismiss.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kWDGPadding],
+        [dismiss.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kWDGPadding],
         fitsContent]];
     UIStackView *stack=[UIStackView new];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=0;stack.translatesAutoresizingMaskIntoConstraints=NO;[scroll addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
@@ -870,32 +1006,47 @@ static const CGFloat kWDGMenuCancelGap=8;
         [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
         [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor]]];
-    UILabel *titleLabel=[UILabel new];titleLabel.translatesAutoresizingMaskIntoConstraints=NO;titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];titleLabel.textColor=UIColor.labelColor;titleLabel.numberOfLines=0;titleLabel.text=title;titleLabel.textAlignment=NSTextAlignmentCenter;
-    [stack addArrangedSubview:titleLabel];[stack setCustomSpacing:subtitle.length?6:14 afterView:titleLabel];
+    UILabel *titleLabel=[UILabel new];titleLabel.translatesAutoresizingMaskIntoConstraints=NO;titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];titleLabel.textColor=UIColor.labelColor;titleLabel.numberOfLines=0;titleLabel.text=title;titleLabel.textAlignment=NSTextAlignmentCenter;titleLabel.accessibilityTraits=UIAccessibilityTraitHeader;
+    [stack addArrangedSubview:titleLabel];[stack setCustomSpacing:subtitle.length?4:16 afterView:titleLabel];
     if(subtitle.length){
-        UILabel *subtitleLabel=[UILabel new];subtitleLabel.translatesAutoresizingMaskIntoConstraints=NO;subtitleLabel.font=[UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+        UILabel *subtitleLabel=[UILabel new];subtitleLabel.translatesAutoresizingMaskIntoConstraints=NO;subtitleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
         subtitleLabel.textColor=UIColor.secondaryLabelColor;subtitleLabel.numberOfLines=0;subtitleLabel.text=subtitle;subtitleLabel.textAlignment=NSTextAlignmentCenter;
-        [stack addArrangedSubview:subtitleLabel];[stack setCustomSpacing:12 afterView:subtitleLabel];
+        [stack addArrangedSubview:subtitleLabel];[stack setCustomSpacing:16 afterView:subtitleLabel];
     }
-    if(items.count){
-        NSMutableArray<UIView *> *views=[NSMutableArray array];
-        [items enumerateObjectsUsingBlock:^(WDGMenuItem *item,NSUInteger index,__unused BOOL *stop){
-            if(index>0)[views addObject:[self menuHairline]];
-            if(item.isSwitch){[views addObject:[self switchRowWithTitle:item.title on:item.switchOn handler:item.switchHandler]];return;}
-            if(item.showsChevron){[views addObject:[self navRowWithTitle:item.title tag:(NSInteger)index]];return;}
-            WDGRowControl *row=[self menuRowWithTitle:item.title color:item.destructive?UIColor.systemRedColor:UIColor.labelColor checked:item.checked tag:(NSInteger)index];
-            row.enabled=item.enabled;if(!item.enabled)row.alpha=0.4;
-            [views addObject:row];
-        }];
-        UIStackView *rows=[[UIStackView alloc] initWithArrangedSubviews:views];rows.axis=UILayoutConstraintAxisVertical;rows.spacing=0;rows.translatesAutoresizingMaskIntoConstraints=NO;
-        [stack addArrangedSubview:rows];
-    }
+    // Items are grouped into inset boxes; an item with `section` starts a new
+    // box (with a caption when the section has a name), `footer` explains it.
+    __block UIStackView *groupStack=nil;
+    __block UIView *lastView=nil;
+    void (^closeGroup)(NSString *)=^(NSString *footer){
+        if(!groupStack)return;
+        UIView *group=WDGGroupBox();[group addSubview:groupStack];
+        [NSLayoutConstraint activateConstraints:@[[groupStack.leadingAnchor constraintEqualToAnchor:group.leadingAnchor],[groupStack.trailingAnchor constraintEqualToAnchor:group.trailingAnchor],[groupStack.topAnchor constraintEqualToAnchor:group.topAnchor],[groupStack.bottomAnchor constraintEqualToAnchor:group.bottomAnchor]]];
+        [stack addArrangedSubview:group];lastView=group;
+        if(footer.length){[stack setCustomSpacing:6 afterView:group];UIView *caption=WDGGroupCaption(footer,NO);[stack addArrangedSubview:caption];lastView=caption;}
+        [stack setCustomSpacing:16 afterView:lastView];
+        groupStack=nil;
+    };
+    __block NSString *pendingFooter=nil;
+    [items enumerateObjectsUsingBlock:^(WDGMenuItem *item,NSUInteger index,__unused BOOL *stop){
+        if(!groupStack||item.section){
+            closeGroup(pendingFooter);pendingFooter=nil;
+            if(item.section.length){UIView *caption=WDGGroupCaption(item.section,NO);[stack addArrangedSubview:caption];[stack setCustomSpacing:6 afterView:caption];}
+            groupStack=[UIStackView new];groupStack.axis=UILayoutConstraintAxisVertical;groupStack.spacing=0;groupStack.translatesAutoresizingMaskIntoConstraints=NO;
+        }
+        BOOL separator=groupStack.arrangedSubviews.count>0;
+        [groupStack addArrangedSubview:[self menuRowForItem:item index:index separator:separator]];
+        if(item.footer.length)pendingFooter=item.footer;
+    }];
+    closeGroup(pendingFooter);
 }
 - (void)presentMenuWithTitle:(NSString *)title subtitle:(NSString *)subtitle items:(NSArray<WDGMenuItem *> *)items {
+    [self presentMenuWithTitle:title subtitle:subtitle items:items dismissTitle:@"取消"];
+}
+- (void)presentMenuWithTitle:(NSString *)title subtitle:(NSString *)subtitle items:(NSArray<WDGMenuItem *> *)items dismissTitle:(NSString *)dismissTitle {
     WDGOverlayView *overlay=[self beginOverlayWithIdentifier:@"WDG.Menu"];
     if(!overlay)return;
     self.menuItems=[items copy];
-    [self installMenuTitle:title subtitle:subtitle items:items inCard:overlay.card];
+    [self installMenuTitle:title subtitle:subtitle items:items dismissTitle:dismissTitle inCard:overlay.card];
     [self.window.rootViewController.view layoutIfNeeded];
     __weak WDGPanel *weakSelf=self;
     [overlay presentWithCompletion:^{WDGPanel *panel=weakSelf;if(panel&&panel.overlay==overlay&&!panel.overlayBusy)panel.card.hidden=YES;}];
@@ -944,13 +1095,14 @@ static const CGFloat kWDGMenuCancelGap=8;
 }
 - (void)chooseCartTarget {
     NSArray *rows=[[NSArray alloc] initWithArray:WDGCartCandidates() copyItems:YES];
-    if(!rows.count){[self alert:@"先刷新一下购物车" message:@"助手会自动读取商品。未开售的条目也能在这里选择。 "];return;}
+    if(!rows.count){[self alert:@"购物车还没加载" message:@"先打开微店购物车刷新一次，再回来选择。未开售的商品也可以选。"];return;}
     BOOL explicit=[WDGCartDiagnostics()[@"selectionSource"] isEqual:@"assistant_explicit"];
     NSMutableArray<WDGMenuItem *> *items=[NSMutableArray array];
-    [items addObject:[WDGMenuItem itemWithTitle:@"跟随购物车勾选项（默认）" checked:!explicit destructive:NO action:^{if(![rows isEqual:WDGCartCandidates()]){[self alert:@"购物车有更新" message:@"请重新选择目标。 "];return;}WDGCartChooseLine(nil);[self refresh];}]];
-    for(NSDictionary *row in rows){NSString *key=[row[@"lineKey"] copy];NSDictionary *raw=[WDGCartRawLine(key) copy];NSString *title=[NSString stringWithFormat:@"%@ · %@ × %@",row[@"title"]?:@"商品",row[@"skuTitle"]?:@"未选规格",row[@"quantity"]?:@"?"];[items addObject:[WDGMenuItem itemWithTitle:title checked:NO destructive:NO action:^{if(!raw||![raw isEqual:WDGCartRawLine(key)]||!WDGCartChooseLine(key)){[self alert:@"商品已更新" message:@"请重新核对规格和数量。 "];return;}[self refresh];}]];}
-    NSString *subtitle=explicit?@"当前来源：手动指定\n只选择目标，不修改购物车、不下单。":@"当前来源：购物车勾选（默认）\n只选择目标，不修改购物车、不下单。";
-    [self presentMenuWithTitle:@"要抢哪件" subtitle:subtitle items:items];
+    WDGMenuItem *follow=[WDGMenuItem itemWithTitle:@"跟随购物车勾选" checked:!explicit destructive:NO action:^{if(![rows isEqual:WDGCartCandidates()]){[self alert:@"购物车已变化" message:@"请重新选择商品。"];return;}WDGCartChooseLine(nil);[self refresh];}];
+    follow.symbol=@"cart";follow.footer=@"默认选项：抢购物车里已勾选的商品。";follow.identifier=@"WDG.MenuRow.0";[items addObject:follow];
+    BOOL first=YES;
+    for(NSDictionary *row in rows){NSString *key=[row[@"lineKey"] copy];NSDictionary *raw=[WDGCartRawLine(key) copy];NSString *title=[NSString stringWithFormat:@"%@ · %@ × %@",row[@"title"]?:@"商品",row[@"skuTitle"]?:@"默认规格",row[@"quantity"]?:@"?"];WDGMenuItem *item=[WDGMenuItem itemWithTitle:title checked:NO destructive:NO action:^{if(!raw||![raw isEqual:WDGCartRawLine(key)]||!WDGCartChooseLine(key)){[self alert:@"商品已变化" message:@"规格或数量有更新，请重新选择。"];return;}[self refresh];}];if(first){item.section=@"手动指定一件";first=NO;}[items addObject:item];}
+    [self presentMenuWithTitle:@"选择商品" subtitle:@"只决定抢哪件，不会改动购物车" items:items];
 }
 - (NSDate *)selectedMinute {
     NSCalendar *c=[(self.datePicker.calendar?:NSCalendar.currentCalendar) copy];c.timeZone=self.datePicker.timeZone?:NSTimeZone.localTimeZone;
@@ -959,17 +1111,17 @@ static const CGFloat kWDGMenuCancelGap=8;
 - (NSDecimalNumber *)maximumValue {
     NSString *text=[self.maximumAmount.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSRegularExpression *p=[NSRegularExpression regularExpressionWithPattern:@"\\A[0-9]+(?:\\.[0-9]{1,2})?\\z" options:0 error:NULL];
-    if(!text.length||[p numberOfMatchesInString:text options:0 range:NSMakeRange(0,text.length)]!=1){[self alert:@"填写最高实付金额" message:@"含运费，最多两位小数；确认金额超过它就停止。 "];return nil;}
+    if(!text.length||[p numberOfMatchesInString:text options:0 range:NSMakeRange(0,text.length)]!=1){[self alert:@"请填写最高实付" message:@"含运费，最多两位小数。确认页金额超过它就不下单。"];return nil;}
     NSDecimalNumber *value=[NSDecimalNumber decimalNumberWithString:text locale:@{NSLocaleDecimalSeparator:@"."}];
-    if([value isEqual:NSDecimalNumber.notANumber]||[value compare:NSDecimalNumber.zero]!=NSOrderedDescending){[self alert:@"金额应大于零" message:@"请核对最高实付金额。 "];return nil;}return value;
+    if([value isEqual:NSDecimalNumber.notANumber]||[value compare:NSDecimalNumber.zero]!=NSOrderedDescending){[self alert:@"最高实付需大于 0" message:nil];return nil;}return value;
 }
 - (NSString *)formattedAmount:(NSDecimalNumber *)amount {
     NSNumberFormatter *formatter=[NSNumberFormatter new];formatter.locale=[[NSLocale alloc] initWithLocaleIdentifier:@"zh_CN"];formatter.numberStyle=NSNumberFormatterDecimalStyle;formatter.usesGroupingSeparator=NO;formatter.minimumFractionDigits=2;formatter.maximumFractionDigits=2;return [formatter stringFromNumber:amount]?:amount.stringValue;
 }
 - (NSString *)clockSummary:(NSDictionary *)clock {
     if([clock[@"valid"] boolValue]&&[clock[@"status"] isEqual:@"native_recent"]&&[clock[@"offsetMs"] isKindOfClass:NSNumber.class])
-        return [NSString stringWithFormat:@"微店时钟 %+.0f ms",[clock[@"offsetMs"] doubleValue]];
-    return @"本地时间 · 尚无有效校准样本";
+        return [NSString stringWithFormat:@"已对齐微店时间 · 偏差 %+.0f 毫秒",[clock[@"offsetMs"] doubleValue]];
+    return @"未校准 · 按手机时间开抢";
 }
 - (NSDate *)localDeadlineForDate:(NSDate *)date clockSnapshot:(NSDictionary **)snapshot {
     [WDGCore.shared refreshServerClock];
@@ -983,40 +1135,45 @@ static const CGFloat kWDGMenuCancelGap=8;
     if(snapshot)*snapshot=clock;
     NSTimeInterval now=NSDate.date.timeIntervalSince1970,announcedDelta=date.timeIntervalSince1970-now,localDelta=local.timeIntervalSince1970-now;
     if(!date||!isfinite(announcedDelta)||announcedDelta<2||announcedDelta>43200||!isfinite(localDelta)||localDelta<2||localDelta>43200){
-        [self alert:@"请重新选择开抢时间" message:@"公告时刻与本地执行时刻都须在未来 2 秒至 12 小时内；时差校正后也按此范围校验。 "];return nil;
+        [self alert:@"开抢时间不可用" message:@"请选择 2 秒后到 12 小时内的时间（按校准后的时间计算）。"];return nil;
     }
     return local;
 }
 - (void)schedule {
     NSDecimalNumber *maximum=[self maximumValue];if(!maximum)return;[self endEditing];
     NSArray *items=[[NSArray alloc] initWithArray:WDGCartSelectedLines() copyItems:YES];NSString *key=[WDGCartSnapshotKey() copy];NSArray *keys=[[items valueForKey:@"lineKey"] sortedArrayUsingSelector:@selector(compare:)];
-    if(!items.count||!key.length){[self alert:@"先选好商品" message:@"刷新购物车或点商品卡选择目标。 "];return;}
+    if(!items.count||!key.length){[self alert:@"还没选商品" message:@"在微店购物车勾选商品，或点面板上的商品行手动指定。"];return;}
     NSDate *date=[self selectedMinute];NSDictionary *clock=nil;
     if(![self localDeadlineForDate:date clockSnapshot:&clock])return;
     NSUInteger lanes=self.concurrentLanes;
     NSDecimalNumber *total=[maximum decimalNumberByMultiplyingBy:[NSDecimalNumber decimalNumberWithMantissa:lanes exponent:0 isNegative:NO]];
     NSDictionary *first=items.firstObject;
-    NSMutableDictionary *productRow=[WDGSheetRow(@"商品",[NSString stringWithFormat:@"%@ · %@ × %@%@",first[@"title"]?:@"商品",first[@"skuTitle"]?:@"未选规格",first[@"quantity"]?:@"?",items.count>1?[NSString stringWithFormat:@" · 共 %lu 条",(unsigned long)items.count]:@""],NO) mutableCopy];
+    NSMutableDictionary *productRow=[WDGSheetRow(@"商品",[NSString stringWithFormat:@"%@ · %@ × %@%@",first[@"title"]?:@"商品",first[@"skuTitle"]?:@"默认规格",first[@"quantity"]?:@"?",items.count>1?[NSString stringWithFormat:@" · 共 %lu 件",(unsigned long)items.count]:@""],NO) mutableCopy];
     productRow[@"middle"]=@YES;
     NSDictionary *core=WDGCore.shared.status;
     BOOL retryOn=[core[@"retryEnabled"] boolValue];
     NSUInteger window=[core[@"retryWindow"] unsignedIntegerValue]?:60,maxCalls=[core[@"retryMaxCalls"] unsignedIntegerValue]?:200;
     BOOL audio=[core[@"keepAlive"][@"audioDeclared"] boolValue];
-    NSMutableString *footnote=[NSMutableString string];
-    if(lanes>1)[footnote appendFormat:@"每次同时发出 %lu 路请求，可能重复下单（单笔上限 ¥%@，%lu 路合计 ¥%@）。",(unsigned long)lanes,[self formattedAmount:maximum],(unsigned long)lanes,[self formattedAmount:total]];
-    [footnote appendString:@"到点直接创建订单，实付超过最高实付即停止，不打开支付链接。"];
-    if(retryOn)[footnote appendFormat:@"失败或无响应会约每 0.3 秒重试，直到成功、售罄等明确失败或 %lu 秒重试窗口结束（最多 %lu 次请求）。结果未知的请求可能已生成额外的未付款订单，请到微店订单列表核对。",(unsigned long)window,(unsigned long)maxCalls];
-    else [footnote appendString:@"未开启自动重试：只提交一次。"];
-    [footnote appendString:audio?@"切到后台或锁屏时用静音音频保活，任务继续执行。":@"微店未声明后台音频，切到后台约 30 秒后可能被系统挂起；在此期间任务照常执行。"];
-    NSString *sheetTitle=lanes>1?[NSString stringWithFormat:@"确认 %lu 路竞速任务",(unsigned long)lanes]:@"确认这笔任务";
-    NSString *primaryTitle=lanes>1?[NSString stringWithFormat:@"确认 %lu 路 · 可能多单",(unsigned long)lanes]:@"确认并准备";
-    NSString *retryValue=retryOn?[NSString stringWithFormat:@"开 · 到点后 %lu 秒内",(unsigned long)window]:@"关 · 只提交一次";
+    NSMutableArray<NSString *> *notes=[NSMutableArray array];
+    [notes addObject:[NSString stringWithFormat:@"• 到点直接下单，实付超过 ¥%@ 就不下单；不会自动付款。",[self formattedAmount:maximum]]];
+    if(retryOn)[notes addObject:[NSString stringWithFormat:@"• 失败后约每 0.3 秒重试，最长 %lu 秒、最多 %lu 次请求，遇到售罄等明确失败即停止。",(unsigned long)window,(unsigned long)maxCalls]];
+    else [notes addObject:@"• 自动重试已关闭，只提交一次。"];
+    if(lanes>1)[notes addObject:[NSString stringWithFormat:@"• 每次同时发出 %lu 路请求，最多可能下 %lu 单，合计最高 ¥%@。",(unsigned long)lanes,(unsigned long)lanes,[self formattedAmount:total]]];
+    if(retryOn||lanes>1)[notes addObject:@"• 结果未知的请求可能多出未付款订单，请到微店订单列表核对。"];
+    [notes addObject:audio?@"• 切到后台或锁屏后用静音音频保持运行，任务照常执行。":@"• 微店未开启后台音频，切到后台约 30 秒后可能被系统暂停。"];
+    NSString *sheetTitle=lanes>1?[NSString stringWithFormat:@"确认 %lu 路抢购",(unsigned long)lanes]:@"确认抢购";
+    NSString *primaryTitle=lanes>1?[NSString stringWithFormat:@"确认 %lu 路 · 可能多单",(unsigned long)lanes]:@"确认抢购";
+    NSString *retryValue=retryOn?[NSString stringWithFormat:@"开 · 最长 %lu 秒",(unsigned long)window]:@"关 · 只提交一次";
+    NSMutableArray<NSDictionary *> *rows=[NSMutableArray arrayWithObjects:productRow,WDGSheetRow(@"开抢时间",self.timeValue.text?:@"",YES),WDGSheetRow(@"最高实付",[NSString stringWithFormat:@"¥%@",[self formattedAmount:maximum]],YES),WDGSheetRow(@"自动重试",retryValue,NO),nil];
+    [rows addObject:WDGSheetRow(@"并发",lanes>1?[NSString stringWithFormat:@"%lu 路 · 最多 %lu 单",(unsigned long)lanes,(unsigned long)lanes]:@"单路",NO)];
+    [rows addObject:WDGSheetRow(@"时间校准",[self clockSummary:clock],NO)];
     WDGSheetController *sheet=[WDGSheetController sheetWithTitle:sheetTitle
-        rows:@[productRow,WDGSheetRow(@"开抢",self.timeValue.text?:@"",NO),WDGSheetRow(@"最高实付",[NSString stringWithFormat:@"¥%@",[self formattedAmount:maximum]],YES),WDGSheetRow(@"并发",[NSString stringWithFormat:@"每次 %lu 路",(unsigned long)lanes],NO),WDGSheetRow(@"重试",retryValue,NO),WDGSheetRow(@"时钟",[self clockSummary:clock],NO)]
-        footnote:footnote warning:lanes>1||retryOn
+        rows:rows
+        footnote:[notes componentsJoinedByString:@"\n"] warning:lanes>1
         primaryTitle:primaryTitle
-        primaryAction:^{NSArray *nowKeys=[[WDGCartSelectedLines() valueForKey:@"lineKey"] sortedArrayUsingSelector:@selector(compare:)];if(![key isEqual:WDGCartSnapshotKey()]||![keys isEqual:nowKeys]){[self alert:@"购物车目标已变化" message:@"请重新核对商品和规格。 "];return;}NSError *error=nil;if(![WDGCore.shared armCartAt:date maximumTotal:maximum concurrentLanes:lanes clockSnapshot:clock error:&error])[self alert:@"任务未设置" message:error.localizedDescription];}
-        secondaryTitle:@"再看看"];
+        primaryAction:^{NSArray *nowKeys=[[WDGCartSelectedLines() valueForKey:@"lineKey"] sortedArrayUsingSelector:@selector(compare:)];if(![key isEqual:WDGCartSnapshotKey()]||![keys isEqual:nowKeys]){[self alert:@"商品已变化" message:@"购物车勾选有更新，请重新核对后再设置。"];return;}NSError *error=nil;if(![WDGCore.shared armCartAt:date maximumTotal:maximum concurrentLanes:lanes clockSnapshot:clock error:&error])[self alert:@"设置失败" message:error.localizedDescription];}
+        secondaryTitle:@"取消"];
+    sheet.symbolName=lanes>1?@"exclamationmark.triangle.fill":@"bag.fill";
     [self presentSheet:sheet];
 }
 // 详情页直提：复用同一套时间选择与确认 sheet，但确认后只 arm detailOnce；
@@ -1024,34 +1181,51 @@ static const CGFloat kWDGMenuCancelGap=8;
 - (void)scheduleDetailOnce {
     [self endEditing];
     NSString *detailReason=nil;
-    if(!WDGVisibleDetailController(&detailReason)){[self alert:@"先打开商品详情页" message:detailReason?:@"详情页直提需要当前可见的商品详情页。 "];return;}
+    if(!WDGVisibleDetailController(&detailReason)){[self alert:@"请先打开商品详情页" message:detailReason];return;}
     NSDate *date=[self selectedMinute];NSDictionary *clock=nil;
     if(![self localDeadlineForDate:date clockSnapshot:&clock])return;
     NSTimeInterval delta=date.timeIntervalSince1970-NSDate.date.timeIntervalSince1970;
-    if(!isfinite(delta)||delta<2||delta>590){[self alert:@"请重新选择开抢时间" message:@"详情页直提与接口参数一致，只支持未来 2 秒至 10 分钟。 "];return;}
+    if(!isfinite(delta)||delta<2||delta>590){[self alert:@"开抢时间不可用" message:@"详情页直提只支持 10 分钟内开抢。"];return;}
     WDGSheetController *sheet=[WDGSheetController sheetWithTitle:@"确认详情页直提"
-        rows:@[WDGSheetRow(@"商品",@"当前打开的商品详情页",NO),WDGSheetRow(@"方式",@"详情页直提（到点自动点立即购买）",NO),WDGSheetRow(@"开抢",self.timeValue.text?:@"",NO),WDGSheetRow(@"时钟",[self clockSummary:clock],NO)]
-        footnote:@"到点会先触发立即购买、再自动提交；比购物车模式多一次跳转，可能失败"
+        rows:@[WDGSheetRow(@"商品",@"当前详情页的商品",NO),WDGSheetRow(@"开抢时间",self.timeValue.text?:@"",YES),WDGSheetRow(@"时间校准",[self clockSummary:clock],NO)]
+        footnote:@"• 到点自动点「立即购买」并提交订单，不会自动付款。\n• 比购物车模式多一步跳转，成功率略低。\n• 需要选规格时会停下等你选，选完自动提交。"
         warning:YES
-        primaryTitle:@"确认详情页直提"
-        primaryAction:^{NSString *reason=nil;if(!WDGVisibleDetailController(&reason)){[self alert:@"详情页已关闭" message:reason?:@"请回到商品详情页再试。 "];return;}NSError *error=nil;if(![WDGCore.shared armAt:date action:@"detailOnce" payType:nil error:&error])[self alert:@"任务未设置" message:error.localizedDescription];}
-        secondaryTitle:@"再看看"];
+        primaryTitle:@"确认直提"
+        primaryAction:^{NSString *reason=nil;if(!WDGVisibleDetailController(&reason)){[self alert:@"详情页已关闭" message:reason?:@"请回到商品详情页再试。"];return;}NSError *error=nil;if(![WDGCore.shared armAt:date action:@"detailOnce" payType:nil error:&error])[self alert:@"设置失败" message:error.localizedDescription];}
+        secondaryTitle:@"取消"];
+    sheet.symbolName=@"bolt.fill";
     [self presentSheet:sheet];
 }
-- (void)cancel {[WDGCore.shared cancelTask:@"用户取消任务"];}
+// 取消抢购需要二次确认：已发出的请求无法撤回，说清楚后果。
+- (void)confirmCancel {
+    NSDictionary *task=WDGCore.shared.status[@"task"];
+    BOOL sent=[task[@"state"] isEqual:@"sending"]||[task[@"attempt"] unsignedIntegerValue]>0;
+    WDGSheetController *sheet=[WDGSheetController sheetWithTitle:@"取消抢购？"
+        rows:@[]
+        footnote:sent?@"已发出的下单请求无法撤回，取消后不再重试。请到微店订单列表核对是否已下单。":@"取消后到点不会提交订单。"
+        warning:NO
+        primaryTitle:@"取消抢购"
+        primaryAction:^{[self cancel];}
+        secondaryTitle:@"继续抢购"];
+    sheet.primaryDestructive=YES;sheet.symbolName=@"xmark.octagon.fill";
+    [self presentSheet:sheet];
+}
+- (void)cancel {[WDGCore.shared cancelTask:@"已手动取消"];}
 - (void)export {
-    NSError *error=nil;NSString *file=[WDGCore.shared exportReport:&error];if(!file){[self alert:@"导出失败" message:error.localizedDescription?:@"请稍后重试"];return;}
+    NSError *error=nil;NSString *file=[WDGCore.shared exportReport:&error];if(!file){[self alert:@"导出失败" message:error.localizedDescription?:@"请稍后再试。"];return;}
     UIActivityViewController *a=[[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:file]] applicationActivities:nil];a.popoverPresentationController.sourceView=self.card;a.popoverPresentationController.sourceRect=self.card.bounds;[self.window.rootViewController presentViewController:a animated:YES completion:nil];
 }
 - (void)chooseConcurrentLanes {
     NSMutableArray<WDGMenuItem *> *items=[NSMutableArray array];
-    NSArray<NSString *> *titles=@[@"单路（默认）",@"双路 · 可能重复下单",@"四路 · 最多 4 单"];
-    NSArray<NSNumber *> *values=@[@1,@2,@4];
+    NSArray<NSString *> *titles=@[@"单路（推荐）",@"2 路",@"4 路"];
+    NSArray<NSString *> *values=@[@"",@"最多 2 单",@"最多 4 单"];
+    NSArray<NSNumber *> *lanesValues=@[@1,@2,@4];
     for(NSUInteger index=0;index<titles.count;index++){
-        NSUInteger lanes=values[index].unsignedIntegerValue;
-        [items addObject:[WDGMenuItem itemWithTitle:titles[index] checked:self.concurrentLanes==lanes destructive:NO action:^{self.concurrentLanes=lanes;[self refresh];}]];
+        NSUInteger lanes=lanesValues[index].unsignedIntegerValue;
+        WDGMenuItem *item=[WDGMenuItem itemWithTitle:titles[index] checked:self.concurrentLanes==lanes destructive:NO action:^{self.concurrentLanes=lanes;[self refresh];[self showSettings];}];
+        item.value=values[index];[items addObject:item];
     }
-    [self presentMenuWithTitle:@"下单并发" subtitle:@"多路会对同一订单目标同时发出多个请求，可能分别成功并重复下单。最终确认会列出最多订单数及总扣款上限。" items:items];
+    [self presentMenuWithTitle:@"并发路数" subtitle:@"多路同时提交更快，但每一路都可能成功，会重复下单。确认时会列出最多单数和合计金额。" items:items];
 }
 - (void)chooseRetryWindow {
     NSMutableArray<WDGMenuItem *> *items=[NSMutableArray array];
@@ -1059,28 +1233,46 @@ static const CGFloat kWDGMenuCancelGap=8;
     for(NSNumber *value in @[@10,@30,@60,@120]){
         NSUInteger seconds=value.unsignedIntegerValue;
         NSString *title=seconds==60?@"60 秒（默认）":[NSString stringWithFormat:@"%lu 秒",(unsigned long)seconds];
-        [items addObject:[WDGMenuItem itemWithTitle:title checked:current==seconds destructive:NO action:^{[WDGCore.shared setRetryEnabled:YES window:(NSTimeInterval)seconds];[self refresh];}]];
+        [items addObject:[WDGMenuItem itemWithTitle:title checked:current==seconds destructive:NO action:^{[WDGCore.shared setRetryEnabled:YES window:(NSTimeInterval)seconds];[self refresh];[self showSettings];}]];
     }
-    [self presentMenuWithTitle:@"重试时长" subtitle:@"到点后在这段时间内持续重试，直到成功、售罄等明确失败或时间用完；结果未知时可能产生额外未付款订单。" items:items];
+    [self presentMenuWithTitle:@"重试时长" subtitle:@"到点后在这段时间内持续重试，直到成功、售罄或时间用完。" items:items];
 }
+// 抢购设置：常用参数集中在一张分组列表里，开关即时生效，点「完成」返回。
+- (void)showSettings {
+    [self endEditing];
+    NSMutableArray<WDGMenuItem *> *items=[NSMutableArray array];
+    BOOL retryOn=[WDGCore.shared.status[@"retryEnabled"] boolValue];
+    NSUInteger window=[WDGCore.shared.status[@"retryWindow"] unsignedIntegerValue]?:60;
+    WDGMenuItem *duration=[WDGMenuItem itemWithTitle:@"重试时长" checked:NO destructive:NO action:^{[self chooseRetryWindow];}];
+    duration.value=[NSString stringWithFormat:@"%lu 秒",(unsigned long)window];duration.symbol=@"timer";duration.showsChevron=YES;duration.enabled=retryOn;duration.identifier=@"WDG.RetryWindow";
+    duration.footer=@"失败后持续重试，直到成功、售罄或时间用完。结果未知的请求可能多出未付款订单。";
+    __weak WDGMenuItem *weakDuration=duration;
+    WDGMenuItem *retry=[WDGMenuItem switchItemWithTitle:@"失败自动重试" on:retryOn handler:^(BOOL on){[WDGCore.shared setRetryEnabled:on window:window];WDGMenuItem *row=weakDuration;if(row)[self setMenuItem:row enabled:on];[self refresh];}];
+    retry.symbol=@"arrow.clockwise";retry.section=@"重试";retry.identifier=@"WDG.RetryToggle";
+    [items addObject:retry];[items addObject:duration];
+    WDGMenuItem *lanes=[WDGMenuItem itemWithTitle:@"并发路数" checked:NO destructive:NO action:^{[self chooseConcurrentLanes];}];
+    lanes.value=self.concurrentLanes>1?[NSString stringWithFormat:@"%lu 路",(unsigned long)self.concurrentLanes]:@"单路";
+    lanes.symbol=@"square.stack.3d.up";lanes.showsChevron=YES;lanes.enabled=![self taskLocked];lanes.section=@"并发";lanes.identifier=@"WDG.Lanes";
+    lanes.footer=[self taskLocked]?@"抢购进行中，结束后才能修改。":@"多路可能重复下单，一般用单路即可。";
+    [items addObject:lanes];
+    [self presentMenuWithTitle:@"抢购设置" subtitle:nil items:items dismissTitle:@"完成"];
+}
+// ···：不常用的功能。
 - (void)showMore {
     [self endEditing];
     NSMutableArray<WDGMenuItem *> *items=[NSMutableArray array];
-    NSString *lanesValue=self.concurrentLanes>1?[NSString stringWithFormat:@"%lu 路",(unsigned long)self.concurrentLanes]:@"单路";
-    WDGMenuItem *lanes=[WDGMenuItem itemWithTitle:[NSString stringWithFormat:@"并发 · %@",lanesValue] checked:NO destructive:NO action:^{[self chooseConcurrentLanes];}];
-    lanes.enabled=self.primaryButton.enabled;lanes.showsChevron=YES;[items addObject:lanes];
     NSString *detailReason=nil;
     BOOL detailReady=WDGVisibleDetailController(&detailReason)!=nil;
     WDGMenuItem *detail=[WDGMenuItem itemWithTitle:@"详情页直提" checked:NO destructive:NO action:^{[self scheduleDetailOnce];}];
-    detail.enabled=detailReady&&self.primaryButton.enabled;[items addObject:detail];
-    BOOL retryOn=[WDGCore.shared.status[@"retryEnabled"] boolValue];
-    NSUInteger window=[WDGCore.shared.status[@"retryWindow"] unsignedIntegerValue]?:60;
-    [items addObject:[WDGMenuItem switchItemWithTitle:@"失败自动重试（默认开）" on:retryOn handler:^(BOOL on){[WDGCore.shared setRetryEnabled:on window:window];[self refresh];}]];
-    WDGMenuItem *duration=[WDGMenuItem itemWithTitle:[NSString stringWithFormat:@"重试时长 · %lu 秒",(unsigned long)window] checked:NO destructive:NO action:^{[self chooseRetryWindow];}];
-    duration.enabled=retryOn;duration.showsChevron=YES;[items addObject:duration];
+    detail.symbol=@"bolt";detail.showsChevron=YES;detail.enabled=detailReady&&![self taskLocked];detail.identifier=@"WDG.DetailOnce";
+    detail.footer=[self taskLocked]?@"抢购进行中，结束后才能使用。":(detailReady?@"在当前商品详情页，到点自动点「立即购买」并提交。":(detailReason?:@"请先打开商品详情页。"));
+    [items addObject:detail];
     BOOL adsOn=[WDGCore.shared.status[@"ads"][@"enabled"] boolValue];
-    [items addObject:[WDGMenuItem switchItemWithTitle:@"去广告" on:adsOn handler:^(BOOL on){[WDGCore.shared setAdsEnabled:on];}]];
-    [self presentMenuWithTitle:@"更多" subtitle:detailReady?nil:(detailReason?:@"详情页直提只在商品详情页可用") items:items];
+    WDGMenuItem *ads=[WDGMenuItem switchItemWithTitle:@"屏蔽广告" on:adsOn handler:^(BOOL on){[WDGCore.shared setAdsEnabled:on];}];
+    ads.symbol=@"eye.slash";ads.section=@"";ads.identifier=@"WDG.Ads";[items addObject:ads];
+    WDGMenuItem *exportItem=[WDGMenuItem itemWithTitle:@"导出诊断" checked:NO destructive:NO action:^{[self export];}];
+    exportItem.symbol=@"square.and.arrow.up";exportItem.showsChevron=YES;exportItem.identifier=@"WDG.ExportDiagnostics";[items addObject:exportItem];
+    [self presentMenuWithTitle:@"更多" subtitle:nil items:items dismissTitle:@"完成"];
 }
 @end
 void WDGShowOverlay(void) {

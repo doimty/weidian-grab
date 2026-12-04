@@ -14,7 +14,7 @@
 #import <string.h>
 
 NSString * const WDGStateDidChange = @"WDGStateDidChange";
-NSString * const WDGVersion = @"0.10.0";
+NSString * const WDGVersion = @"0.10.1";
 #ifndef WDG_BUILD_ID
 #define WDG_BUILD_ID "local-unbuilt"
 #endif
@@ -302,7 +302,7 @@ static id WDGDetailFind(UIViewController *controller,NSUInteger depth) {
 }
 static id WDGDetailController(NSString **reason) {
     if(UIApplication.sharedApplication.applicationState!=UIApplicationStateActive){if(reason)*reason=@"请回到微店并打开商品详情页";return nil;}
-    if(!NSClassFromString(@"WDBGoodsDetailController")){if(reason)*reason=@"当前版本未提供商品详情页控制器";return nil;}
+    if(!NSClassFromString(@"WDBGoodsDetailController")){if(reason)*reason=@"当前微店版本不支持详情页直提";return nil;}
     for(UIWindow *window in WDGDetailWindows()) {
         if(!window||window.hidden||window.alpha<=0.01)continue;
         id found=WDGDetailFind(window.rootViewController,0);
@@ -315,12 +315,12 @@ static NSString *WDGDetailItemID(id controller,NSString **reason) {
     SEL selector=NSSelectorFromString(@"itemId");
     Method method=WDGDetailInstanceMethod(controller,selector,2);
     if(!method||!WDGDetailMethodReturns(method,'@')||!WDGDetailMethodArgument(method,1,':')){
-        if(reason)*reason=@"详情页 itemId 读取 ABI 不匹配，未设置任务";return nil;
+        if(reason)*reason=@"当前微店版本不支持详情页直提（读取商品 ID 失败）";return nil;
     }
     id value=nil;
     @try{value=((id(*)(id,SEL))objc_msgSend)(controller,selector);}
-    @catch(__unused NSException *exception){if(reason)*reason=@"详情页 itemId 读取异常，未设置任务";return nil;}
-    if(![value isKindOfClass:NSString.class]||![(NSString *)value length]){if(reason)*reason=@"详情页商品信息尚未加载完成，请稍后重试";return nil;}
+    @catch(__unused NSException *exception){if(reason)*reason=@"读取商品 ID 出错，未设置";return nil;}
+    if(![value isKindOfClass:NSString.class]||![(NSString *)value length]){if(reason)*reason=@"商品信息还在加载，请稍后再试";return nil;}
     return [(NSString *)value copy];
 }
 // Both the arm-time check and the fire-time check use this exact ABI gate:
@@ -334,8 +334,8 @@ static id WDGDetailTarget(NSString **itemIDOut,NSString **reason) {
     id controller=WDGDetailController(&why);
     if(!controller){if(reason)*reason=why?:@"请先打开商品详情页";return nil;}
     NSString *itemID=WDGDetailItemID(controller,&why);
-    if(!itemID){if(reason)*reason=why?:@"详情页商品信息尚未加载完成";return nil;}
-    if(!WDGDetailPurchaseReady(controller)){if(reason)*reason=@"立即购买方法 ABI 不是 void(id,SEL)，未设置任务";return nil;}
+    if(!itemID){if(reason)*reason=why?:@"商品信息还在加载，请稍后再试";return nil;}
+    if(!WDGDetailPurchaseReady(controller)){if(reason)*reason=@"当前微店版本不支持详情页直提（立即购买接口不匹配）";return nil;}
     if(itemIDOut)*itemIDOut=itemID;
     if(reason)*reason=nil;
     return controller;
@@ -349,7 +349,7 @@ id WDGVisibleDetailController(NSString **reason) {
     }
     id found=nil;NSString *why=nil;
     @try{found=WDGDetailController(&why);}
-    @catch(__unused NSException *exception){why=@"读取详情页状态异常";}
+    @catch(__unused NSException *exception){why=@"读取详情页出错";}
     if(reason)*reason=found?nil:(why?:@"请先打开商品详情页");
     return found;
 }
@@ -444,7 +444,7 @@ id WDGVisibleDetailController(NSString **reason) {
                 _task=[task mutableCopy];
                 BOOL sent=[@[@"sending",@"unknown"] containsObject:task[@"state"]];
                 _task[@"state"]=sent?@"unknown":@"cancelled";
-                _task[@"reason"]=sent?@"上次接口请求结果待核对，不自动重试":@"App 已重启，旧任务已取消";
+                _task[@"reason"]=sent?@"上次下单结果未知，请到订单列表核对":@"微店已重启，之前的抢购已取消";
             }
         }
         WDGAdsInstall();
@@ -560,7 +560,7 @@ id WDGVisibleDetailController(NSString **reason) {
 }
 - (BOOL)armCartAt:(NSDate *)date maximumTotal:(NSDecimalNumber *)maximumTotal concurrentLanes:(NSUInteger)lanes clockSnapshot:(NSDictionary *)clockSnapshot error:(NSError **)error {
     if(!NSThread.isMainThread){if(error)*error=WGDError(1,@"请在主线程设置任务");return NO;}
-    if(lanes!=1&&lanes!=2&&lanes!=4){if(error)*error=WGDError(30,@"并发只支持 1/2/4 路");return NO;}
+    if(lanes!=1&&lanes!=2&&lanes!=4){if(error)*error=WGDError(30,@"并发只支持单路、2 路或 4 路");return NO;}
     NSDictionary *review=[clockSnapshot copy],*fresh=[WDGReadServerClock() copy];
     self.serverClock=fresh;
     NSDate *localDue=date;NSDictionary *chosen=review;
@@ -595,7 +595,7 @@ id WDGVisibleDetailController(NSString **reason) {
     if(!NSThread.isMainThread){if(error)*error=WGDError(1,@"请在主线程设置任务");return NO;}
     NSTimeInterval validationNow=NSDate.date.timeIntervalSince1970;
     NSTimeInterval delta=date.timeIntervalSince1970-validationNow;
-    if(self.cancellingTask||[@[@"sending",@"unknown"] containsObject:self.task[@"state"]]){if(error)*error=WGDError(3,@"上一笔接口请求仍需核对结果，请勿覆盖");return NO;}
+    if(self.cancellingTask||[@[@"sending",@"unknown"] containsObject:self.task[@"state"]]){if(error)*error=WGDError(3,@"上一笔抢购结果未知，请先到订单列表核对");return NO;}
     BOOL cartTask=[action isEqual:@"preheatOnce"];
     BOOL detailTask=[action isEqual:@"detailOnce"];
     id detailTarget=nil;NSString *detailItemID=nil;
@@ -605,7 +605,7 @@ id WDGVisibleDetailController(NSString **reason) {
     NSString *sampleKey=[(cartTask?WDGCartSnapshotKey():self.snapshot[@"sampleKey"]) copy];
     NSString *reason=nil;
     if(![@[@"reminder",@"dryRun",@"serviceOnce",@"preheatOnce",@"detailOnce"] containsObject:action])reason=@"未知任务类型";
-    else if(!isfinite(delta)||delta<2||delta>86400)reason=@"任务时间请设在 2 秒至 24 小时以内";
+    else if(!isfinite(delta)||delta<2||delta>86400)reason=@"开抢时间需在 2 秒后到 24 小时内";
     else if(detailTask){
         // Same gates as the fire path: visible detail page, readable itemId and
         // an exact void(id,SEL) purchase method. Nothing is stored on disk.
@@ -624,17 +624,17 @@ id WDGVisibleDetailController(NSString **reason) {
         }
     }
     else if(cartTask){
-        if(!sampleKey.length||WDGCartSelectedLines().count==0)reason=@"请先在购物车页明确选择目标商品";
-        else if(![maximum isKindOfClass:NSDecimalNumber.class]||[maximum isEqual:NSDecimalNumber.notANumber]||[maximum compare:NSDecimalNumber.zero]!=NSOrderedDescending)reason=@"请确认大于零的最高实付金额";
+        if(!sampleKey.length||WDGCartSelectedLines().count==0)reason=@"请先在购物车勾选商品，或在面板里手动指定";
+        else if(![maximum isKindOfClass:NSDecimalNumber.class]||[maximum isEqual:NSDecimalNumber.notANumber]||[maximum compare:NSDecimalNumber.zero]!=NSOrderedDescending)reason=@"最高实付需大于 0";
         else {
             NSString *preheatReason=nil;
-            if(![WDGOrderService preheatReady:&preheatReason])reason=preheatReason?:@"预热接口未就绪";
+            if(![WDGOrderService preheatReady:&preheatReason])reason=preheatReason?:@"下单接口未就绪，请稍后再试";
         }
     }
-    if(detailTask && delta>590)reason=@"详情页直提只支持十分钟以内，请把任务设在十分钟以内";
-    if([action isEqual:@"serviceOnce"] && delta>590)reason=@"接口参数本轮只验证十分钟有效期，请把任务设在十分钟以内";
+    if(detailTask && delta>590)reason=@"详情页直提只支持 10 分钟内开抢";
+    if([action isEqual:@"serviceOnce"] && delta>590)reason=@"此模式只支持 10 分钟内开抢";
     if(cartTask&&(!isfinite(delta)||delta<2||delta>43200||!isfinite(localDelta)||localDelta<2||localDelta>43200))
-        reason=@"公告时刻与本地执行时刻都须在未来 2 秒至 12 小时内，请重新确认时差和时间";
+        reason=@"开抢时间需在 2 秒后到 12 小时内（按校准后的时间计算）";
     if(reason){if(error)*error=WGDError(2,reason);return NO;}
     WDGOrderService *prepared=nil;
     BOOL retryOn=self.cartRetryEnabled;NSTimeInterval retryWindow=self.cartRetryWindow;
@@ -647,13 +647,13 @@ id WDGVisibleDetailController(NSString **reason) {
            ![prepared configureConcurrentLanes:self.cartLanes error:error]||
            ![prepared configureRetryEnabled:retryOn window:retryWindow error:error]||
            ![prepared configureCartDueAt:localDue maximumTotal:maximum error:error]){
-            if(prepared&&![prepared.sampleKey isEqual:sampleKey]&&error)*error=WGDError(21,@"准备期间购物车目标已变化，请重新确认");
+            if(prepared&&![prepared.sampleKey isEqual:sampleKey]&&error)*error=WGDError(21,@"购物车勾选已变化，请重新确认");
             return NO;
         }
     }
     [self cancelTask:@"新任务替代旧任务"];
-    if([@[@"sending",@"unknown"] containsObject:self.task[@"state"]]){if(error)*error=WGDError(3,@"旧任务的创建请求已经发出，请先核对结果");return NO;}
-    if((cartTask&&![sampleKey isEqual:WDGCartSnapshotKey()])||([action isEqual:@"serviceOnce"]&&![sampleKey isEqual:self.snapshot[@"sampleKey"]])){if(error)*error=WGDError(21,@"准备期间目标已变化，请重新确认");return NO;}
+    if([@[@"sending",@"unknown"] containsObject:self.task[@"state"]]){if(error)*error=WGDError(3,@"上一笔抢购已发出下单请求，请先到订单列表核对");return NO;}
+    if((cartTask&&![sampleKey isEqual:WDGCartSnapshotKey()])||([action isEqual:@"serviceOnce"]&&![sampleKey isEqual:self.snapshot[@"sampleKey"]])){if(error)*error=WGDError(21,@"商品已变化，请重新确认");return NO;}
     if(detailTask){
         NSString *nowItemID=nil,*nowReason=nil;
         id nowTarget=WDGDetailTarget(&nowItemID,&nowReason);
@@ -663,7 +663,7 @@ id WDGVisibleDetailController(NSString **reason) {
     NSTimeInterval armedAt=NSDate.date.timeIntervalSince1970,armedMono=WDGMonotonicSeconds();
     NSTimeInterval dueTS=localDue.timeIntervalSince1970;
     if(cartTask&&(date.timeIntervalSince1970-armedAt<2||date.timeIntervalSince1970-armedAt>43200||dueTS-armedAt<2||dueTS-armedAt>43200)){
-        if(error)*error=WGDError(2,@"准备后公告时刻或本地执行时刻已超出未来 2 秒至 12 小时，请重新确认");return NO;
+        if(error)*error=WGDError(2,@"开抢时间已过或超出 12 小时，请重新选择");return NO;
     }
     self.preparedService=prepared;self.lastReceipt=nil;
     NSTimeInterval fireAt=cartTask?dueTS-5:dueTS;
@@ -695,7 +695,7 @@ id WDGVisibleDetailController(NSString **reason) {
         self.task[@"clockGeneration"]=clock[@"clockGeneration"]?:@0;
         self.task[@"clockSample"]=clock;self.task[@"clockReason"]=clock[@"reason"]?:@"";
         self.task[@"serverOffsetMs"]=self.task[@"clockOffsetMs"];self.task[@"serverClockOk"]=@(native);
-        if(!native)self.task[@"reason"]=@"已确认回退：按本地时间运行，不自动应用后续校准样本";
+        if(!native)self.task[@"reason"]=@"未校准，按手机时间开抢";
     }
     // Inside the last five seconds, start the same one warmup immediately.
     // Persist the exact T-5 instant; do not add an early Create or a retry.
@@ -708,12 +708,12 @@ id WDGVisibleDetailController(NSString **reason) {
 // This only freezes a local request; submitTask owns Confirm/Create dispatch.
 - (WDGOrderService *)preparePreheatWithPayType:(NSNumber *)payType error:(NSError **)error {
     NSString *key=[WDGCartSnapshotKey() copy];
-    if(!key.length){if(error)*error=WGDError(20,@"请在购物车或助手中明确选择目标商品");return nil;}
+    if(!key.length){if(error)*error=WGDError(20,@"请先在购物车勾选商品，或在面板里手动指定");return nil;}
     id request=WDGCartBuildRequest(error);
     if(!request)return nil;
-    if(![key isEqual:WDGCartSnapshotKey()]){if(error)*error=WGDError(21,@"构建期间购物车目标已变化，请重新确认");return nil;}
+    if(![key isEqual:WDGCartSnapshotKey()]){if(error)*error=WGDError(21,@"购物车勾选已变化，请重新确认");return nil;}
     WDGOrderService *service=[WDGOrderService preparePreheatRequest:request sampleKey:key payType:payType error:error];
-    if(service&&![key isEqual:WDGCartSnapshotKey()]){if(error)*error=WGDError(21,@"准备期间购物车目标已变化，请重新确认");return nil;}
+    if(service&&![key isEqual:WDGCartSnapshotKey()]){if(error)*error=WGDError(21,@"购物车勾选已变化，请重新确认");return nil;}
     return service;
 }
 - (void)tick:(NSTimer *)timer {
@@ -729,13 +729,13 @@ id WDGVisibleDetailController(NSString **reason) {
     WDGTickDecision decision=WDGTaskGateTick(&_taskGate,now,paused);
     if(decision==WDGTickWait)return;
     if(decision==WDGTickPaused){
-        if(![self.task[@"reason"] isEqual:@"已到点，等待回到微店商品页后执行"]){
-            self.task[@"reason"]=@"已到点，等待回到微店商品页后执行";
+        if(![self.task[@"reason"] isEqual:@"已到点，回到微店商品页后继续"]){
+            self.task[@"reason"]=@"已到点，回到微店商品页后继续";
             [self recordEvent:@"detail_paused" details:@{@"taskId":self.task[@"id"]?:@""}];
         }
         return;
     }
-    if(decision==WDGTickExpired){[self cancelTask:[NSString stringWithFormat:@"唤醒时已超过执行窗口（%.0f 秒）或时间无效，未提交",[self.task[@"lateLimit"] doubleValue]]];return;}
+    if(decision==WDGTickExpired){[self cancelTask:[NSString stringWithFormat:@"恢复运行时已超过开抢窗口（%.0f 秒），未提交",[self.task[@"lateLimit"] doubleValue]]];return;}
     if(decision==WDGTickIdle){[timer invalidate];self.timer=nil;return;}
     if(cartTask&&[self.task[@"clockMode"] isEqual:@"native_recent"]){
         // Fire-time recheck never cancels: a valid moved offset re-targets the
@@ -753,7 +753,7 @@ id WDGVisibleDetailController(NSString **reason) {
         }
         if(![self.task[@"state"] isEqual:@"armed"])return;
     }
-    if([self.task[@"action"] isEqual:@"preheatOnce"] && ![self.task[@"sampleKey"] isEqual:WDGCartSnapshotKey()]){[self cancelTask:@"购物车目标、规格或数量已变化"];return;}
+    if([self.task[@"action"] isEqual:@"preheatOnce"] && ![self.task[@"sampleKey"] isEqual:WDGCartSnapshotKey()]){[self cancelTask:@"购物车商品、规格或数量已变化，已取消"];return;}
     NSTimeInterval late=now-[self.task[@"fireAt"] doubleValue];
     [self.timer invalidate];self.timer=nil;
     NSString *action=self.task[@"action"],*firedTaskID=[self.task[@"id"] copy];
@@ -764,13 +764,13 @@ id WDGVisibleDetailController(NSString **reason) {
     if(WDGActionIsInterface(action.UTF8String)){
         NSError *error=nil;NSString *taskID=[self.task[@"id"] copy];
         self.task[@"state"]=[action isEqual:@"preheatOnce"]?@"preheating":@"sending";
-        self.task[@"reason"]=[action isEqual:@"preheatOnce"]?@"读取确认订单数据，尚未创建订单":@"直接提交创建订单接口，等待响应";
+        self.task[@"reason"]=[action isEqual:@"preheatOnce"]?@"正在确认订单，尚未下单":@"正在提交订单，等待结果";
         [self recordEvent:@"interface_send" details:@{@"taskId":taskID}];
         __weak WDGCore *weakSelf=self;
         if(![self.task[@"id"] isEqual:taskID]||![@[@"preheating",@"sending"] containsObject:self.task[@"state"]]||!self.preparedService)return;
         BOOL sent=[self.preparedService submitTask:taskID completion:^(NSDictionary *receipt){[weakSelf completeReply:receipt taskID:taskID];} error:&error];
         if(![self.task[@"id"] isEqual:taskID])return;
-        if(!sent&&[@[@"preheating",@"waitingSale",@"sending"] containsObject:self.task[@"state"]]){self.task[@"state"]=@"failed";self.task[@"reason"]=error.localizedDescription?:@"参数验证未通过，未发出请求";self.preparedService=nil;[self recordEvent:@"interface_not_sent" details:@{@"taskId":taskID,@"reason":self.task[@"reason"]}];}
+        if(!sent&&[@[@"preheating",@"waitingSale",@"sending"] containsObject:self.task[@"state"]]){self.task[@"state"]=@"failed";self.task[@"reason"]=error.localizedDescription?:@"订单参数校验未通过，未提交";self.preparedService=nil;[self recordEvent:@"interface_not_sent" details:@{@"taskId":taskID,@"reason":self.task[@"reason"]}];}
         else if(sent&&[@[@"preheating",@"waitingSale",@"sending"] containsObject:self.task[@"state"]]){
             // Backstop only: the service ends itself at due + window. Cover the
             // whole window plus one wave timeout and a margin.
@@ -782,7 +782,7 @@ id WDGVisibleDetailController(NSString **reason) {
     } else {
         self.firedCount++;
         self.task[@"state"]=@"fired";
-        self.task[@"reason"]=[action isEqual:@"dryRun"]?@"本地定时演练完成，未发网络请求":@"已到设定时间";
+        self.task[@"reason"]=[action isEqual:@"dryRun"]?@"演练完成，未发出请求":@"已到设定时间";
         [self recordEvent:@"local_task_complete" details:@{@"action":action,@"taskId":self.task[@"id"]}];
         [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
         WDGShowOverlay();
@@ -809,18 +809,18 @@ id WDGVisibleDetailController(NSString **reason) {
     else {
         SEL selector=NSSelectorFromString(@"itemId");
         Method method=WDGDetailInstanceMethod(controller,selector,2);
-        if(!method||!WDGDetailMethodReturns(method,'@')||!WDGDetailMethodArgument(method,1,':')){reason=@"详情页 itemId 读取 ABI 不匹配，未提交";errorCode=@42;}
+        if(!method||!WDGDetailMethodReturns(method,'@')||!WDGDetailMethodArgument(method,1,':')){reason=@"读取商品 ID 失败，未提交";errorCode=@42;}
         else {
             id value=nil;
             @try{value=((id(*)(id,SEL))objc_msgSend)(controller,selector);}
-            @catch(__unused NSException *exception){reason=@"详情页 itemId 读取异常，未提交";errorCode=@43;}
+            @catch(__unused NSException *exception){reason=@"读取商品 ID 出错，未提交";errorCode=@43;}
             if(!reason){
-                if(![value isKindOfClass:NSString.class]||![(NSString *)value length]){reason=@"详情页 itemId 为空，未提交";errorCode=@44;}
+                if(![value isKindOfClass:NSString.class]||![(NSString *)value length]){reason=@"商品 ID 为空，未提交";errorCode=@44;}
                 else if(expected.length&&![(NSString *)value isEqualToString:expected]){reason=@"详情页商品已变化，未提交";errorCode=@45;}
             }
         }
     }
-    if(!reason&&!WDGDetailPurchaseReady(controller)){reason=@"立即购买方法 ABI 不是 void(id,SEL)，未提交";errorCode=@46;}
+    if(!reason&&!WDGDetailPurchaseReady(controller)){reason=@"立即购买接口不匹配，未提交";errorCode=@46;}
     if(reason){
         self.task[@"state"]=@"failed";
         self.task[@"reason"]=reason;
@@ -831,7 +831,7 @@ id WDGVisibleDetailController(NSString **reason) {
         return;
     }
     self.task[@"state"]=@"preheating";
-    self.task[@"reason"]=@"已触发立即购买，等待确认订单数据";
+    self.task[@"reason"]=@"已点立即购买，等待确认页";
     self.detailPollAttempts=0;self.detailFiredAt=NSDate.date.timeIntervalSince1970;
     // Hand the key back to the app before the click so any sheet or push the
     // app presents lands in its own window hierarchy instead of over the panel.
@@ -913,8 +913,8 @@ id WDGVisibleDetailController(NSString **reason) {
         NSNumber *payType=options.count==1&&[options.firstObject isKindOfClass:NSDictionary.class]?((NSDictionary *)options.firstObject)[@"type"]:nil;
         [timer invalidate];self.detailPoll=nil;
         [self recordEvent:@"detail_poll" details:@{@"taskId":taskID,@"result":[NSString stringWithFormat:@"%@/%@/payOptions:%lu",pageKind.length?pageKind:@"none",stage,(unsigned long)options.count],@"stage":stage,@"pageKind":pageKind,@"class":WDGDetailFrontClassName()}];
-        if(options.count>1){[self failDetailTask:[NSString stringWithFormat:@"未拿到确认页数据，未提交：确认页有 %lu 个可用支付按钮，无法唯一确定",(unsigned long)options.count] result:@"failed"];return;}
-        if(![payType isKindOfClass:NSNumber.class]){[self failDetailTask:@"未拿到确认页数据，未提交：确认页未给出唯一支付参数" result:@"failed"];return;}
+        if(options.count>1){[self failDetailTask:[NSString stringWithFormat:@"未提交：确认页有 %lu 种支付方式，无法自动选择",(unsigned long)options.count] result:@"failed"];return;}
+        if(![payType isKindOfClass:NSNumber.class]){[self failDetailTask:@"未提交：确认页没有给出可用的支付方式" result:@"failed"];return;}
         [self submitDetailSample:sampleKey payType:payType];
         return;
     }
@@ -946,11 +946,11 @@ id WDGVisibleDetailController(NSString **reason) {
         return @"未提交：等待规格选择超时（25 秒）";
     NSString *stage=self.detailLastStage.length?self.detailLastStage:@"none";
     if(self.detailSawNewSample&&[stage isEqual:@"confirmed"])
-        return @"未提交：确认页已出现，但样本时间早于触发时刻，未提交";
+        return @"未提交：确认页数据早于开抢时刻";
     if(self.detailSawSample&&self.detailOnlyQuickRequest)
-        return @"未提交：快速下单页已出现但确认数据未回（stage=request）";
+        return @"未提交：确认页已出现，但订单数据未返回";
     if(self.detailSawNewSample)
-        return [NSString stringWithFormat:@"未提交：页面已变化但阶段为 %@，未提交",stage];
+        return [NSString stringWithFormat:@"未提交：页面状态异常（%@）",stage];
     return [NSString stringWithFormat:@"未提交：点了立即购买但 %lu 秒内没有出现确认页",(unsigned long)WDGDetailPollSeconds];
 }
 // The app answered with its own alert (未开售/已售罄/限购). An alert is never a
@@ -1006,14 +1006,14 @@ id WDGVisibleDetailController(NSString **reason) {
     if(!service){[self failDetailTask:error.localizedDescription?:@"确认页参数未就绪，未提交"];return;}
     self.preparedService=service;self.lastReceipt=nil;
     self.task[@"state"]=@"sending";
-    self.task[@"reason"]=@"已触发立即购买，正在提交创建订单";
+    self.task[@"reason"]=@"已点立即购买，正在提交订单";
     [self recordEvent:@"detail_submit" details:@{@"taskId":taskID?:@""}];
     __weak WDGCore *weakSelf=self;
     BOOL sent=[service submitTask:taskID completion:^(NSDictionary *receipt){[weakSelf completeReply:receipt taskID:taskID];} error:&error];
     if(![self.task[@"id"] isEqual:taskID])return;
     if(!sent&&[@[@"preheating",@"waitingSale",@"sending"] containsObject:self.task[@"state"]]){
         self.task[@"state"]=@"failed";
-        self.task[@"reason"]=error.localizedDescription?:@"参数验证未通过，未发出请求";
+        self.task[@"reason"]=error.localizedDescription?:@"订单参数校验未通过，未提交";
         self.preparedService=nil;
         [self recordEvent:@"detail_not_sent" details:@{@"taskId":taskID?:@"",@"reason":self.task[@"reason"]}];
     } else if(sent&&[@[@"preheating",@"waitingSale",@"sending"] containsObject:self.task[@"state"]]){
@@ -1039,7 +1039,7 @@ id WDGVisibleDetailController(NSString **reason) {
         // The service reports cancelled, or unknown while a request is in flight.
         [service stopRetrying:reason];
         if([self.task[@"id"] isEqual:taskID]&&[@[@"preheating",@"waitingSale",@"sending",@"unknown"] containsObject:self.task[@"state"]]){
-            self.task[@"reason"]=[NSString stringWithFormat:@"%@；已发出的创建请求无法撤回，请核对微店订单列表",self.task[@"reason"]?:@"已停止重试"];
+            self.task[@"reason"]=[NSString stringWithFormat:@"%@；已发出的下单请求无法撤回，请到微店订单列表核对",self.task[@"reason"]?:@"已停止重试"];
             [self recordEvent:@"cancel_after_send" details:@{@"taskId":taskID?:@""}];
         }
         self.cancellingTask=NO;return;
@@ -1047,7 +1047,7 @@ id WDGVisibleDetailController(NSString **reason) {
     [self.replyTimeout invalidate];self.replyTimeout=nil;
     if(self.preparedService==service)self.preparedService=nil;
     if([self.task[@"id"] isEqual:taskID]&&[@[@"armed",@"firing",@"preheating",@"waitingSale"] containsObject:self.task[@"state"]]){
-        self.task[@"state"]=@"cancelled";self.task[@"reason"]=reason?:@"用户取消";
+        self.task[@"state"]=@"cancelled";self.task[@"reason"]=reason?:@"已手动取消";
         [self recordEvent:@"task_cancelled" details:@{@"reason":self.task[@"reason"],@"taskId":taskID?:@""}];
         if([self.task[@"action"] isEqual:@"detailOnce"])[self finishDetailWithResult:@"cancelled" reason:self.task[@"reason"]];
     }
@@ -1065,7 +1065,7 @@ id WDGVisibleDetailController(NSString **reason) {
         // Re-confirming after due reports an earlier stage: keep the state,
         // still show the newest message.
         if(next>current)self.task[@"state"]=state;
-        self.task[@"reason"]=receipt[@"message"]?:@"等待确认数据";
+        self.task[@"reason"]=receipt[@"message"]?:@"正在确认订单";
         [self recordEvent:@"interface_stage" details:@{@"taskId":taskID,@"state":self.task[@"state"],@"reason":self.task[@"reason"],@"attempt":self.task[@"attempt"]?:@0,@"createCalls":self.task[@"createCalls"]?:@0,@"errorMsg":self.task[@"lastError"]?:@""}];return;
     }
     if(![@[@"apiSucceeded",@"failed",@"cancelled",@"unknown"] containsObject:state?:@""])state=@"unknown";
@@ -1074,7 +1074,7 @@ id WDGVisibleDetailController(NSString **reason) {
     // Unknown is provisional: keep the service and accept its late final reply.
     if(![state isEqual:@"unknown"])self.preparedService=nil;
     self.task[@"state"]=state;
-    self.task[@"reason"]=receipt[@"message"]?:@"接口结果待核对";
+    self.task[@"reason"]=receipt[@"message"]?:@"结果未知，请核对订单";
     self.task[@"apiSucceeded"]=receipt[@"apiSucceeded"]?:@NO;
     self.task[@"orderCount"]=receipt[@"orderCount"]?:@0;
     [self recordEvent:@"interface_result" details:@{@"taskId":taskID,@"state":state,@"reason":self.task[@"reason"],@"attempt":self.task[@"attempt"]?:@0,@"createCalls":self.task[@"createCalls"]?:@0,@"errorMsg":self.task[@"lastError"]?:@""}];
@@ -1085,9 +1085,9 @@ id WDGVisibleDetailController(NSString **reason) {
     NSString *taskID=timer.userInfo;
     if(![self.task[@"id"] isEqual:taskID]||![@[@"preheating",@"waitingSale",@"sending"] containsObject:self.task[@"state"]])return;
     [self.preparedService expireUnresolvedTask:taskID];
-    if([@[@"preheating",@"waitingSale"] containsObject:self.task[@"state"]]){[self cancelTask:@"确认数据等待超时，创建请求未发出"];return;}
+    if([@[@"preheating",@"waitingSale"] containsObject:self.task[@"state"]]){[self cancelTask:@"确认订单超时，未提交"];return;}
     if(![self.task[@"state"] isEqual:@"sending"])return;
-    self.task[@"state"]=@"unknown";self.task[@"reason"]=@"创建接口暂未返回，订单结果待核对，可能已生成订单";
+    self.task[@"state"]=@"unknown";self.task[@"reason"]=@"下单请求暂未返回，可能已下单，请到订单列表核对";
     [self recordEvent:@"interface_timeout" details:@{@"taskId":taskID}];
 }
 - (void)copyRetryFields:(NSDictionary *)receipt {
@@ -1134,7 +1134,7 @@ id WDGVisibleDetailController(NSString **reason) {
         [self.preparedService updateDueAt:[NSDate dateWithTimeIntervalSince1970:announced]];
     }
     self.task[@"clockReason"]=reason;
-    self.task[@"reason"]=[NSString stringWithFormat:@"%@，旧校准样本已失效；改按手机本地时间继续执行",reason];
+    self.task[@"reason"]=[NSString stringWithFormat:@"%@，改按手机时间继续",reason];
     [self recordEvent:@"clock_fallback" details:@{@"taskId":taskID,@"reason":reason,@"clockMode":self.task[@"clockMode"]?:@"local"}];
 }
 - (void)clockChanged:(NSNotification *)n {

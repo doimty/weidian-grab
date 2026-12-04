@@ -103,7 +103,7 @@ NSDictionary *WDGKeepAliveStatus(void) {
     BOOL declared=WDGAudioDeclared(),playing=gPlayer.playing,task=gHasTask;
     NSString *mode=!gRunning?@"off":(playing?@"audio":@"backgroundTask");
     NSString *reason=!gRunning?@"":(playing?@"后台保活：静音音频":
-        [NSString stringWithFormat:@"后台保活受限，约30秒%@",gAudioReason.length?[NSString stringWithFormat:@"（%@）",gAudioReason]:@""]);
+        [NSString stringWithFormat:@"后台保活受限，约 30 秒%@",gAudioReason.length?[NSString stringWithFormat:@"（%@）",gAudioReason]:@""]);
     return @{@"mode":mode,@"running":@(gRunning),@"audioDeclared":@(declared),@"audioPlaying":@(playing),
              @"backgroundTaskActive":@(task),@"renewals":@(gRenewals),@"reason":reason,@"audioIssue":gAudioReason?:@""};
 }

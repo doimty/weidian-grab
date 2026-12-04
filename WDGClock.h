@@ -31,10 +31,10 @@ FOUNDATION_EXPORT void WDGInvalidateServerClock(void);
 // header (whole Unix seconds, truncated by the server).
 typedef struct { double sendMono; double recvMono; double serverSecond; } WDGTimeProbe;
 // Pure solver. theta = server epoch seconds - monotonic seconds. Each probe
-// bounds theta to (serverSecond-recvMono, serverSecond+1-sendMono); probes are
-// intersected in order of increasing RTT, skipping any that would empty the
-// intersection (an inconsistent edge server). theta is the midpoint and
-// halfWidth its hard error bound. Returns NO when fewer than 2 probes agree.
+// bounds theta to (serverSecond-recvMono, serverSecond+1-sendMono). The answer
+// is the region covered by the most probes (Marzullo), so an inconsistent edge
+// server is outvoted. theta is its midpoint and halfWidth the error bound.
+// Returns NO when fewer than 2 probes agree.
 FOUNDATION_EXPORT BOOL WDGSolveTimeProbes(const WDGTimeProbe * _Nullable probes, NSUInteger count,
     double * _Nullable theta, double * _Nullable halfWidth, NSUInteger * _Nullable used);
 // Pure scheduler: the monotonic send time that makes the next probe land on a

@@ -5,6 +5,7 @@
 #import <math.h>
 #import <string.h>
 #import <time.h>
+#import <stdlib.h>
 
 // Buyer 7.9.62 offline evidence:
 // currentServerTime 0x10587bdd8 = local wall ms + timeOffsetMS.
@@ -229,27 +230,36 @@ static NSUInteger gCalRun;
 BOOL WDGSolveTimeProbes(const WDGTimeProbe *probes, NSUInteger count, double *theta, double *halfWidth, NSUInteger *used) {
     if (used) *used=0;
     if (!probes || count==0) return NO;
-    NSMutableArray<NSNumber *> *order=[NSMutableArray array];
+    // Marzullo: the region agreed on by the most probes. A probe from a skewed
+    // edge server (or a bad Date) is outvoted instead of narrowing the result.
+    NSUInteger n=0;
+    double *edges=calloc(count*2, sizeof(double)); int *kinds=calloc(count*2, sizeof(int));
+    if (!edges || !kinds) { free(edges); free(kinds); return NO; }
     for (NSUInteger i=0;i<count;i++) {
         WDGTimeProbe p=probes[i];
         if (!isfinite(p.sendMono)||!isfinite(p.recvMono)||!isfinite(p.serverSecond)||p.recvMono<p.sendMono) continue;
-        [order addObject:@(i)];
+        edges[n*2]=p.serverSecond-p.recvMono; kinds[n*2]=+1;
+        edges[n*2+1]=p.serverSecond+1.0-p.sendMono; kinds[n*2+1]=-1;
+        ++n;
     }
-    [order sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
-        double ra=probes[a.unsignedIntegerValue].recvMono-probes[a.unsignedIntegerValue].sendMono;
-        double rb=probes[b.unsignedIntegerValue].recvMono-probes[b.unsignedIntegerValue].sendMono;
-        return ra<rb?NSOrderedAscending:(ra>rb?NSOrderedDescending:NSOrderedSame);
-    }];
-    double lo=-INFINITY, hi=INFINITY; NSUInteger n=0;
-    for (NSNumber *index in order) {
-        WDGTimeProbe p=probes[index.unsignedIntegerValue];
-        double l=p.serverSecond-p.recvMono, h=p.serverSecond+1.0-p.sendMono;
-        double nl=MAX(lo,l), nh=MIN(hi,h);
-        if (nl>nh) continue; // inconsistent with the faster probes: skip it
-        lo=nl; hi=nh; ++n;
+    // Insertion sort (n <= a few dozen); starts before ends at equal values.
+    for (NSUInteger i=1;i<n*2;i++) {
+        double e=edges[i]; int k=kinds[i]; NSUInteger j=i;
+        while (j>0 && (edges[j-1]>e || (edges[j-1]==e && kinds[j-1]<k))) { edges[j]=edges[j-1]; kinds[j]=kinds[j-1]; --j; }
+        edges[j]=e; kinds[j]=k;
     }
-    if (used) *used=n;
-    if (n<2 || !isfinite(lo) || !isfinite(hi)) return NO;
+    NSInteger depth=0, best=0; double lo=NAN, hi=NAN;
+    for (NSUInteger i=0;i<n*2;i++) {
+        depth+=kinds[i];
+        if (kinds[i]>0 && depth>best && i+1<n*2) {
+            best=depth; lo=edges[i]; hi=edges[i+1];
+        } else if (kinds[i]>0 && depth==best && i+1<n*2 && edges[i+1]-edges[i]<hi-lo) {
+            lo=edges[i]; hi=edges[i+1];
+        }
+    }
+    free(edges); free(kinds);
+    if (used) *used=(NSUInteger)MAX((NSInteger)0,best);
+    if (best<2 || !isfinite(lo) || !isfinite(hi) || hi<lo) return NO;
     if (theta) *theta=(lo+hi)/2.0;
     if (halfWidth) *halfWidth=(hi-lo)/2.0;
     return YES;

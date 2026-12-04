@@ -6,8 +6,8 @@ on:
     paths: [.github/workflows/publish-test.yml]
 
 env:
-  RUN_ID: '47222224833'
-  TAG: v0.10.0-test1
+  RUN_ID: '47247772006'
+  TAG: v0.10.1-test1
 
 permissions:
   contents: write
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: weidian-grab-roothide-0.10.0
+          name: weidian-grab-roothide-0.10.1
           run-id: ${{ env.RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: art
